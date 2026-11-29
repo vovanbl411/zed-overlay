@@ -102,23 +102,40 @@ def validate_sources(generated: str, source: Path, cache: Path) -> dict[str, sna
 def sync(candidate: Path, generated: Path, source: Path, cache: Path) -> int:
     generated_text = snapshot.read_text(generated)
     crates = validate_sources(generated_text, source, cache)
-    original = snapshot.read_text(candidate)
-    start, end, _ = block(original)
+    original = candidate.read_bytes().decode('utf-8')
+    start, end, old_block = block(original)
     _, _, replacement = block(generated_text)
+    if old_block.splitlines(keepends=True)[0].endswith('\r\n'):
+        replacement = replacement.replace('\n', '\r\n')
     updated = original[:start] + replacement + original[end:]
-    # All validation happens before writing. Offline substitutions remain curated.
-    snapshot.parse_offline_substitutions(updated, crates)
+    substitutions = snapshot.parse_offline_substitutions(updated, crates)
+    repositories = snapshot.offline_repositories(
+        source / 'Cargo.toml', substitutions, snapshot.parse_lock(source / 'Cargo.lock')
+    )
+    lines = updated.splitlines(keepends=True)
+    migrations = []
+    for substitution in substitutions:
+        url = repositories[substitution.crate]
+        if url != substitution.url:
+            index = substitution.line_index
+            lines[index] = lines[index].replace(r'\"' + substitution.url + r'\"', r'\"' + url + r'\"', 1)
+            migrations.append((substitution.crate, substitution.url, url))
+    updated = ''.join(lines)
+
     tmp: Path | None = None
     try:
-        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=candidate.parent, delete=False) as f:
+        with tempfile.NamedTemporaryFile(dir=candidate.parent, delete=False) as f:
             tmp = Path(f.name)
-            f.write(updated)
+            f.write(updated.encode('utf-8'))
         snapshot.validate(tmp, source)
-        os.chmod(tmp, candidate.stat().st_mode & 0o777)
-        tmp.replace(candidate)
+        if updated != original:
+            os.chmod(tmp, candidate.stat().st_mode & 0o777)
+            tmp.replace(candidate)
     finally:
         if tmp is not None and tmp.exists():
             tmp.unlink()
+    for crate, old_url, new_url in migrations:
+        print(f'Offline Git URL migrated for {crate}: {old_url} -> {new_url}')
     return len(crates)
 
 

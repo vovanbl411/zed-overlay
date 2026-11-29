@@ -27,6 +27,10 @@ GIT_DECLARATION = re.compile(
     r'^([A-Za-z0-9_-]+) = \{ git = "([^"]+)"(?:, rev = "([0-9a-f]+)")?$'
 )
 PATH_DECLARATION = re.compile(r'^([A-Za-z0-9_-]+) = \{ path = "([^"]+)"$')
+OFFLINE_REPOSITORY = re.compile(
+    r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/?", re.IGNORECASE
+)
+DEPENDENCY_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
 
 
 class CargoSnapshotError(RuntimeError):
@@ -37,14 +41,19 @@ class CargoSnapshotError(RuntimeError):
 class GitCrate:
     repository: str
     commit: str
+    unpack_path: str = ""
+    references: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
 class OfflineSubstitution:
     crate: str
-    repository: str
+    url: str
     commit: str
+    has_revision: bool
     declaration: str
+    path: str
+    line_index: int
 
 
 def read_text(path: Path) -> str:
@@ -124,12 +133,12 @@ def parse_git_crates(ebuild_text: str) -> dict[str, GitCrate]:
         parts = value.split(";")
         if len(parts) != 3 or not all(parts):
             raise CargoSnapshotError(f"Malformed GIT_CRATES entry for {name!r}.")
-        repository, commit, _unpack_path = parts
+        repository, commit, unpack_path = parts
         if not COMMIT.fullmatch(commit):
             raise CargoSnapshotError(f"Malformed GIT_CRATES commit for {name!r}: {commit!r}.")
         if name in crates:
             raise CargoSnapshotError(f"Duplicate GIT_CRATES entry for {name!r}.")
-        crates[name] = GitCrate(canonical_repository(repository), commit)
+        crates[name] = GitCrate(canonical_repository(repository), commit, unpack_path=unpack_path)
     raise CargoSnapshotError("Unterminated GIT_CRATES block.")
 
 
@@ -158,23 +167,14 @@ def parse_lock(path: Path) -> dict[str, GitCrate]:
         repository_and_query, separator, commit = source[4:].partition("#")
         if not separator or not COMMIT.fullmatch(commit):
             raise CargoSnapshotError(f"Malformed Git source for {name!r}: {source!r}.")
-        repository = repository_and_query.split("?", 1)[0]
-        crate = GitCrate(canonical_repository(repository), commit)
+        repository, _, reference = repository_and_query.partition("?")
+        repository = canonical_repository(repository)
         existing = crates.get(name)
-        if existing is not None and existing != crate:
+        if existing is not None and (existing.repository, existing.commit) != (repository, commit):
             raise CargoSnapshotError(f"Cargo.lock has conflicting Git sources for {name!r}.")
-        crates[name] = crate
+        references = existing.references if existing is not None else frozenset()
+        crates[name] = GitCrate(repository, commit, references=references | {reference})
     return crates
-
-
-def validate_cargo_toml(path: Path) -> None:
-    try:
-        with path.open("rb") as cargo_file:
-            cargo_toml = tomllib.load(cargo_file)
-    except (OSError, tomllib.TOMLDecodeError) as error:
-        raise CargoSnapshotError(f"Could not parse {path}.") from error
-    if not isinstance(cargo_toml, dict):
-        raise CargoSnapshotError(f"Malformed {path}.")
 
 
 def expand_variables(
@@ -197,38 +197,49 @@ def parse_offline_substitutions(
 ) -> list[OfflineSubstitution]:
     """Validate the existing explicit local Cargo replacement convention."""
     variables: dict[str, str] = {}
+    declaration_lines: dict[str, int] = {}
+    commit_sources: dict[str, GitCrate] = {}
     # Ebuild не выполняем: читаем только известную форму local assignments,
     # чтобы проверить pins без запуска команд из файла.
-    for line in ebuild_text.splitlines():
+    lines = ebuild_text.splitlines()
+    for index, line in enumerate(lines):
         match = LOCAL_ASSIGNMENT.fullmatch(line)
         if match is not None:
             name, value = match.groups()
             if name in variables:
                 raise CargoSnapshotError(f"Duplicate local variable {name!r}.")
             variables[name] = value
+            if name.endswith("_GIT"):
+                declaration_lines[name] = index
+        elif re.match(r"^\s*local\s+[A-Z][A-Z0-9_]*_GIT\s*=", line):
+            raise CargoSnapshotError(f"Malformed offline Git declaration: {line.strip()!r}.")
 
-    for line in ebuild_text.splitlines():
+    for line in lines:
         match = GIT_CRATE_COMMIT_ASSIGNMENT.fullmatch(line)
         if match is None:
             continue
         crate, name = match.groups()
+        if name in variables:
+            raise CargoSnapshotError(f"Duplicate offline commit assignment for {name!r}.")
         try:
-            variables[name] = git_crates[crate].commit
+            commit_sources[name] = git_crates[crate]
+            variables[name] = commit_sources[name].commit
         except KeyError as error:
             raise CargoSnapshotError(
                 f"Offline commit {name!r} references missing GIT_CRATES entry {crate!r}."
             ) from error
 
     substitutions: list[OfflineSubstitution] = []
-    for name, raw_declaration in variables.items():
-        if not name.endswith("_GIT"):
-            continue
+    for name, index in declaration_lines.items():
+        raw_declaration = variables[name]
         stem = name.removesuffix("_GIT")
         declaration = expand_variables(raw_declaration, variables, name)
         match = GIT_DECLARATION.fullmatch(declaration)
         if match is None:
             raise CargoSnapshotError(f"Malformed offline Git declaration {name!r}.")
-        crate, repository, declared_commit = match.groups()
+        crate, url, declared_commit = match.groups()
+        if not OFFLINE_REPOSITORY.fullmatch(url) or r'\"' + url + r'\"' not in raw_declaration:
+            raise CargoSnapshotError(f"Unsupported offline Git URL for {name!r}.")
         commit_variables = VARIABLE.findall(raw_declaration)
         if not commit_variables:
             commit_variable = f"{stem}_COMMIT"
@@ -241,6 +252,12 @@ def parse_offline_substitutions(
             raise CargoSnapshotError(f"Malformed offline commit for {name!r}.")
         if declared_commit is not None and declared_commit != commit:
             raise CargoSnapshotError(f"Offline Git declaration {name!r} disagrees with its commit variable.")
+        if crate not in git_crates:
+            raise CargoSnapshotError(f"{crate}: offline substitution is missing from GIT_CRATES.")
+        git_crate = git_crates[crate]
+        commit_source = commit_sources.get(commit_variable, git_crate)
+        if commit != git_crate.commit or commit_source.repository != git_crate.repository:
+            raise CargoSnapshotError(f"{crate}: incompatible offline commit variable {commit_variable!r}.")
 
         path_variable = f"{stem}_PATH"
         try:
@@ -250,12 +267,96 @@ def parse_offline_substitutions(
         except KeyError as error:
             raise CargoSnapshotError(f"Missing offline path declaration {path_variable!r}.") from error
         path_match = PATH_DECLARATION.fullmatch(path_declaration)
-        if path_match is None or path_match.group(1) != crate or commit not in path_match.group(2):
-            raise CargoSnapshotError(f"Malformed offline path declaration {path_variable!r}.")
+        unpack_path = git_crate.unpack_path.replace("%commit%", commit)
+        if path_match is None or path_match.groups() != (crate, "${WORKDIR}/" + unpack_path):
+            raise CargoSnapshotError(f"{crate}: offline path {path_variable!r} differs from its GIT_CRATES unpack path.")
         substitutions.append(
-            OfflineSubstitution(crate, canonical_repository(repository), commit, declaration)
+            OfflineSubstitution(crate, url, commit, declared_commit is not None, declaration, path_match[2], index)
         )
+    if len({item.crate for item in substitutions}) != len(substitutions):
+        raise CargoSnapshotError("Duplicate curated offline Git substitution.")
     return substitutions
+
+
+def offline_repositories(
+    path: Path, substitutions: list[OfflineSubstitution], lock_crates: dict[str, GitCrate]
+) -> dict[str, str]:
+    """Resolve curated Git declarations and verify that their literal prefixes support substitution."""
+    cargo_text = read_text(path)
+    try:
+        cargo_toml = tomllib.loads(cargo_text)
+    except tomllib.TOMLDecodeError as error:
+        raise CargoSnapshotError(f"Could not parse {path}.") from error
+
+    targets = cargo_toml.get("target", {})
+    patches = cargo_toml.get("patch", {})
+    replacements = cargo_toml.get("replace", {})
+    if any(not isinstance(table, dict) for table in (targets, patches, replacements)):
+        raise CargoSnapshotError("Malformed target, patch or replace table in Cargo.toml.")
+    scopes = [cargo_toml, cargo_toml.get("workspace", {}), *targets.values()]
+    if any(not isinstance(scope, dict) for scope in scopes):
+        raise CargoSnapshotError("Malformed workspace or target dependency scope in Cargo.toml.")
+    tables = [scope[key] for scope in scopes for key in DEPENDENCY_TABLES if key in scope]
+    tables.extend(patches.values())
+    if any(not isinstance(table, dict) for table in tables):
+        raise CargoSnapshotError("Malformed dependency table in Cargo.toml.")
+    repositories: dict[str, str] = {}
+    for substitution in substitutions:
+        name = substitution.crate
+        if name not in lock_crates:
+            raise CargoSnapshotError(f"{name}: offline substitution is missing from Cargo.lock.")
+        locked = lock_crates[name]
+        if any(key.partition(":")[0] == name for key in replacements):
+            raise CargoSnapshotError(f"{name}: unsupported upstream replace declaration.")
+        declarations = []
+        for table in tables:
+            for key, declaration in table.items():
+                # A registry dependency can refer to a Git override in a patch table.
+                if not isinstance(declaration, dict) or "git" not in declaration:
+                    continue
+                if key == name or declaration.get("package") == name:
+                    unsupported = {"branch", "tag", "path", "package", "registry", "registry-index", "workspace"}
+                    if key != name or unsupported & declaration.keys():
+                        raise CargoSnapshotError(f"{name}: unsupported upstream Git declaration.")
+                    declarations.append(declaration)
+        if not declarations:
+            raise CargoSnapshotError(
+                f"{name}: expected offline Git declaration is absent from upstream Cargo.toml."
+            )
+        url = declarations[0]["git"]
+        if any(declaration != declarations[0] for declaration in declarations):
+            raise CargoSnapshotError(f"{name}: conflicting upstream Git declarations.")
+        if not isinstance(url, str) or not OFFLINE_REPOSITORY.fullmatch(url):
+            raise CargoSnapshotError(f"{name}: unsupported upstream Git URL.")
+        if canonical_repository(url) != locked.repository:
+            raise CargoSnapshotError(f"{name}: upstream Git declaration repository differs from Cargo.lock.")
+        revision = declarations[0].get("rev")
+        if ("rev" in declarations[0]) != substitution.has_revision:
+            raise CargoSnapshotError(f"{name}: unsupported upstream Git revision selector change.")
+        if revision is not None and revision != locked.commit:
+            raise CargoSnapshotError(f"{name}: upstream Git declaration revision differs from Cargo.lock.")
+        if locked.references != {f"rev={revision}" if revision is not None else ""}:
+            raise CargoSnapshotError(f"{name}: upstream Git declaration selector differs from Cargo.lock.")
+
+        prefix = substitution.declaration.replace(f'"{substitution.url}"', f'"{url}"', 1)
+        if prefix not in cargo_text:
+            raise CargoSnapshotError(f"{name}: unsupported upstream Git declaration syntax.")
+        path_prefix = f'{name} = {{ path = "{substitution.path}"'
+        cargo_text = cargo_text.replace(prefix, path_prefix)
+        # Compare the literal replacement with the intended changes to parsed TOML.
+        # This catches lookalike text and declarations the ebuild would only partly replace.
+        for declaration in declarations:
+            del declaration["git"]
+            declaration.pop("rev", None)
+            declaration["path"] = substitution.path
+        repositories[name] = url
+
+    try:
+        if tomllib.loads(cargo_text) == cargo_toml:
+            return repositories
+    except tomllib.TOMLDecodeError as error:
+        raise CargoSnapshotError("Offline substitutions would produce invalid Cargo.toml.") from error
+    raise CargoSnapshotError("Offline substitutions do not match the upstream Git declaration syntax.")
 
 
 def compare_snapshots(upstream: dict[str, GitCrate], ebuild: dict[str, GitCrate]) -> list[str]:
@@ -296,12 +397,13 @@ def validate(ebuild_path: Path, source_path: Path) -> None:
             f"ebuild: {webrtc_commit}\n"
             f"upstream: {upstream_webrtc_version}"
         )
+    if errors:
+        raise CargoSnapshotError("\n".join(errors))
 
-    cargo_toml_path = source_path / "Cargo.toml"
-    validate_cargo_toml(cargo_toml_path)
-    cargo_toml = read_text(cargo_toml_path)
-    for substitution in parse_offline_substitutions(ebuild_text, ebuild_crates):
-        if substitution.declaration not in cargo_toml:
+    substitutions = parse_offline_substitutions(ebuild_text, ebuild_crates)
+    repositories = offline_repositories(source_path / "Cargo.toml", substitutions, lock_crates)
+    for substitution in substitutions:
+        if substitution.url != repositories[substitution.crate]:
             errors.append(
                 f"{substitution.crate}: expected offline Git declaration is absent from upstream Cargo.toml."
             )
