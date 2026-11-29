@@ -82,13 +82,30 @@ without satisfying the 20 GiB full-build disk requirement. Full build,
 `scanelf`, `lddtree`, native Wayland startup, and arm64 acceptance were NOT RUN.
 This candidate is not runtime-validated.
 
+### Offline Git URL synchronization
+
+Release Watcher runs 45862950551 and 46035481171 stopped during Zed v1.30.2
+preparation. The generated `GIT_CRATES` entry pointed to smol-rs, but the
+curated `ASYNC_TASK_GIT` declaration still pointed to zed-industries.
+
+Both archive modes now update `GIT_CRATES` and reconcile URL changes in existing
+offline substitutions. The synchronizer takes the exact URL spelling from
+`Cargo.toml` after checking the repository and revision against `Cargo.lock`
+and validated Git metadata. It checks shared commit variables and unpack paths
+before replacing the candidate. Missing dependencies, unsupported declarations,
+source disagreements, incompatible unpack paths or commit variables, and
+WebRTC pin drift still require manual reconciliation.
+
+The local v1.30.2 check used the exact upstream source and validated 86 Git
+crate entries against 37 archives. The metadata was reconstructed from
+`Cargo.lock` and the unpack paths in the packaged ebuild because a published
+v1.30.2 crates distribution was unavailable. The owner will run Release Watcher
+with `independent_validation=true` on the implementation branch before merge.
+
 ## Technical debt
 
-Release preparation copies the previous ebuild and synchronizes `GIT_CRATES`
-from validated metadata. The snapshot gate still fails closed if the curated
-offline substitutions or WebRTC pin differ from upstream and need manual
-reconciliation. `emerge -pv` does not prove the complete offline Cargo source
-graph, so a manual full build remains a required acceptance gate.
+`emerge -pv` checks the dependency plan. A manual full build remains a required
+acceptance gate for the complete offline Cargo source graph.
 
 ### Portage sync integration
 

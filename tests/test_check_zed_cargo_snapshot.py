@@ -266,6 +266,20 @@ source = "git+https://github.com/example/new?rev={COMMIT}#{COMMIT}"
         with self.assertRaisesRegex(CHECKER.CargoSnapshotError, "absent from upstream Cargo.toml"):
             self.validate()
 
+    def test_rejects_stale_offline_url_spelling(self) -> None:
+        manifest = self.source / "Cargo.toml"
+        manifest.write_text(manifest.read_text().replace(f"{REPOSITORY}.git", REPOSITORY))
+        before = self.ebuild.read_bytes()
+        with self.assertRaisesRegex(CHECKER.CargoSnapshotError, "absent from upstream Cargo.toml"):
+            self.validate()
+        self.assertEqual(before, self.ebuild.read_bytes())
+
+    def test_rejects_path_that_contains_revision_but_points_elsewhere(self) -> None:
+        text = self.ebuild.read_text()
+        self.ebuild.write_text(text.replace("repository-${EXAMPLE_COMMIT}", "wrong-${EXAMPLE_COMMIT}"))
+        with self.assertRaisesRegex(CHECKER.CargoSnapshotError, "differs from its GIT_CRATES unpack path"):
+            self.validate()
+
     def test_rejects_malformed_git_crates_entry(self) -> None:
         self.ebuild.write_text(
             self.ebuild.read_text(encoding="utf-8").replace(";repository-%commit%", ""),
