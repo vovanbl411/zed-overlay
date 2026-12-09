@@ -5,3 +5,6 @@ __pycache__/
 
 # Local Jekyll build.
 /_site/
+
+# Generated pkgcore metadata cache; never part of a release candidate.
+/metadata/md5-cache/
