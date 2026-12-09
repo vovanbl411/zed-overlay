@@ -9,6 +9,11 @@ Gentoo — дистрибутив Linux, в котором систему сбо
 нативной работы в Wayland, протоколе взаимодействия приложений с графической
 средой.
 
+**Исторический справочник.** Главы ниже описывают автоматизацию до перехода
+на Gentoo Overlay Standard v0.5, на примере Zed 1.28.1.
+Исходные файлы той архитектуры доступны в [ревизии до миграции](https://github.com/vovanbl411/zed-overlay/tree/8ea167a9fc51445a6fb2535fc5430b5b754e5540).
+Актуальное сопровождение описано в [AUTOMATION.md](https://github.com/vovanbl411/zed-overlay/blob/main/docs/AUTOMATION.md).
+
 <div class="chapter-card" markdown="1">
 <p class="eyebrow">Глава 01</p>
 
