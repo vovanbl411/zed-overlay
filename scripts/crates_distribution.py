@@ -173,6 +173,31 @@ def manifest_records(path: Path) -> dict[str, str]:
     return records
 
 
+def distfile_names(ebuild: Path) -> set[str]:
+    """Distfiles of the supported Zed ebuild layout, including both WebRTC arches."""
+    version = ebuild.stem.removeprefix('zed-')
+    archive, _ = names(version)
+    text = ebuild.read_text()
+    validate_uri(text, allow_legacy=False)
+    webrtc = snapshot.parse_webrtc_commit(text)
+    result = {f'zed-{version}.tar.gz', archive,
+              f'webrtc-{webrtc}-linux-x64-release.zip',
+              f'webrtc-{webrtc}-linux-arm64-release.zip'}
+    for entry in sync.parse_entries(text):
+        result.add(f"{entry['repository'].rsplit('/', 1)[1]}-{entry['revision']}.gh.tar.gz")
+    return result
+
+
+def verify_rotation_manifest(before: Path, after: Path, fallback: Path, candidate: Path) -> None:
+    old, new = manifest_records(before), manifest_records(after)
+    retained = distfile_names(fallback)
+    if set(new) != retained | distfile_names(candidate):
+        raise ValueError('Manifest does not match the two retained ebuilds')
+    for name in retained | (old.keys() & new.keys()):
+        if name not in old or old[name] != new.get(name):
+            raise ValueError(f'Existing Manifest distfile changed: {name}')
+
+
 def preserve_manifest(before: Path, after: Path) -> None:
     old, new = manifest_records(before), manifest_records(after)
     for name, line in old.items():
@@ -219,6 +244,9 @@ def main() -> int:
     bundle = sub.add_parser('bundle')
     for name in ('bundle', 'handoff', 'base-commit', 'base-manifest', 'metadata-sha256'):
         bundle.add_argument('--' + name, required=True)
+    rotate = sub.add_parser('verify-rotation')
+    for name in ('before', 'after', 'fallback', 'candidate'):
+        rotate.add_argument(name, type=Path)
     preserve = sub.add_parser('preserve-manifest')
     preserve.add_argument('before', type=Path)
     preserve.add_argument('after', type=Path)
@@ -236,6 +264,8 @@ def main() -> int:
         elif args.action == 'bundle':
             validate_bundle(Path(args.bundle), Path(args.handoff), args.base_commit,
                             Path(args.base_manifest), args.metadata_sha256)
+        elif args.action == 'verify-rotation':
+            verify_rotation_manifest(args.before, args.after, args.fallback, args.candidate)
         else:
             preserve_manifest(args.before, args.after)
     except (OSError, ValueError, KeyError, json.JSONDecodeError, snapshot.CargoSnapshotError, release_handoff.HandoffError) as error:

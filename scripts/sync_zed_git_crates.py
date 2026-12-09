@@ -149,14 +149,15 @@ def license_terms(text: str) -> set[str]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--candidate', required=True, type=Path)
-    parser.add_argument('--generated', required=True, type=Path)
+    parser.add_argument('--generated', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--source', required=True, type=Path)
     parser.add_argument('--cache', required=True, type=Path)
     args = parser.parse_args()
     try:
         candidate_terms = license_terms(snapshot.read_text(args.candidate))
-        generated_terms = license_terms(snapshot.read_text(args.generated))
-        count = sync(args.candidate, args.generated, args.source, args.cache)
+        generated = args.generated or args.candidate
+        generated_terms = license_terms(snapshot.read_text(generated))
+        count = sync(args.candidate, generated, args.source, args.cache)
         print(f'Git dependency count: {count}')
         print('Generated-only licenses for review: ' + json.dumps(sorted(generated_terms - candidate_terms)))
         print('Candidate-only licenses for review: ' + json.dumps(sorted(candidate_terms - generated_terms)))

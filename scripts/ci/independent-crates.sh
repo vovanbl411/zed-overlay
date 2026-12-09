@@ -38,6 +38,7 @@ resolve_tag() {
 
 acquire_source() {
   upstream_commit="$(resolve_tag)"
+  test "$upstream_commit" = "${EXPECTED_UPSTREAM_COMMIT:?}"
   env -u GITHUB_TOKEN git clone --quiet --depth=1 --single-branch --no-tags --branch "$tag" "$repo" "$checkout"
   test "$(git -C "$checkout" rev-parse HEAD)" = "$upstream_commit"
   test "$(grep -Fc 'https://github.com/zed-industries/zed/archive/refs/tags/v${PV/_/-}.tar.gz -> ${P}.tar.gz' "$candidate")" = 1
@@ -107,11 +108,11 @@ verify_inputs() {
   PYTHONDONTWRITEBYTECODE=1 python3 "$overlay/scripts/crates_distribution.py" identity \
     --version "$version" --commit "$upstream_commit" --source-archive "$source_archive" \
     --lock "$source_dir/Cargo.lock" --archive "$archive" --metadata "$metadata"
-  cp -n "$work/cache/"*.gh.tar.gz "$work/dist/"
+  cp --no-clobber "$work/cache/"*.gh.tar.gz "$work/dist/"
 }
 
 sync_metadata() {
-  PYTHONDONTWRITEBYTECODE=1 python3 "$overlay/scripts/sync_zed_git_crates.py" --candidate "$candidate" --generated "$candidate" --source "$source_dir" --cache "$work/cache" | tee -a "$GITHUB_STEP_SUMMARY"
+  PYTHONDONTWRITEBYTECODE=1 python3 "$overlay/scripts/sync_zed_git_crates.py" --candidate "$candidate" --source "$source_dir" --cache "$work/cache" | tee -a "$GITHUB_STEP_SUMMARY"
   PYTHONDONTWRITEBYTECODE=1 python3 "$overlay/scripts/crates_distribution.py" rewrite-uri "$candidate"
 }
 
@@ -127,6 +128,7 @@ validate_candidate() {
     --mount "type=bind,src=$overlay,dst=/overlay,readonly" \
     --mount "type=bind,src=$work,dst=/experiment" \
     --workdir /overlay \
+    --env FALLBACK_VERSION="${FALLBACK_VERSION:?}" \
     --env CANDIDATE_VERSION="$version" \
     --env EXPECTED_ARCHIVE_SHA256="$(sha256sum "$archive" | cut -d' ' -f1)" \
     --env EXPECTED_SOURCE_SHA256="$source_hash" \
@@ -141,12 +143,9 @@ validate_candidate() {
       test "$(portageq envvar DISTDIR)" = "$DISTDIR"
       printf "%s  %s\n" "$EXPECTED_ARCHIVE_SHA256" "$DISTDIR/zed-${CANDIDATE_VERSION}-overlay-crates.tar.xz" | sha256sum -c -
       printf "%s  %s\n" "$EXPECTED_SOURCE_SHA256" "$DISTDIR/zed-${CANDIDATE_VERSION}.tar.gz" | sha256sum -c -
-      start=$SECONDS
-      printf "%s  %s\n" "$EXPECTED_ARCHIVE_SHA256" "$DISTDIR/zed-${CANDIDATE_VERSION}-overlay-crates.tar.xz" | sha256sum -c -
-      printf "%s  %s\n" "$EXPECTED_SOURCE_SHA256" "$DISTDIR/zed-${CANDIDATE_VERSION}.tar.gz" | sha256sum -c -
       PYTHONDONTWRITEBYTECODE=1 python3 scripts/inspect_zed_archive.py --archive "/experiment/dist/zed-${CANDIDATE_VERSION}-overlay-crates.tar.xz" --manifest /overlay/app-editors/zed/Manifest
       PYTHONDONTWRITEBYTECODE=1 python3 scripts/inspect_zed_archive.py --archive "/experiment/dist/zed-${CANDIDATE_VERSION}.tar.gz" --manifest /overlay/app-editors/zed/Manifest
-      PYTHONDONTWRITEBYTECODE=1 python3 scripts/crates_distribution.py preserve-manifest /experiment/original-Manifest /overlay/app-editors/zed/Manifest
+      PYTHONDONTWRITEBYTECODE=1 python3 scripts/crates_distribution.py verify-rotation /experiment/original-Manifest /overlay/app-editors/zed/Manifest "/overlay/app-editors/zed/zed-${FALLBACK_VERSION}.ebuild" "$CANDIDATE_EBUILD"
       start=$SECONDS
       emerge -pv --with-bdeps=y --autounmask=n --oneshot "=app-editors/zed-${CANDIDATE_VERSION}::zed-overlay"
       echo "Portage dependency resolution: $((SECONDS-start))s" | tee -a /experiment/logs/timing.txt
