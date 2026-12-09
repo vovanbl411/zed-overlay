@@ -61,7 +61,8 @@ def validate_metadata(data: object, version: str) -> dict:
     for key, pattern in (('upstream_commit', SHA1), ('source_sha256', SHA256), ('cargo_lock_sha256', SHA256)):
         if not isinstance(data[key], str) or not pattern.fullmatch(data[key]):
             raise ValueError(f'Invalid {key}')
-    if data['generator'] != {'name': 'pycargoebuild', 'version': '0.16.0'}:
+    if data['generator'] not in ({'name': 'pycargoebuild', 'version': '0.16.0'},
+                                 {'name': 'pycargoebuild', 'version': '0.17.2'}):
         raise ValueError('Unsupported generator')
     archive = data['archive']
     if (not isinstance(archive, dict) or set(archive) != {'filename', 'size', 'sha256'} or
@@ -106,7 +107,7 @@ def create_metadata(version: str, commit: str, source: Path, source_archive: Pat
     sync.validate_sources(text, source, cache)
     data = {'schema_version': 1, 'zed_version': version, 'upstream_tag': f'v{version}',
             'upstream_commit': commit, 'source_sha256': sha256(source_archive),
-            'cargo_lock_sha256': sha256(lock), 'generator': {'name': 'pycargoebuild', 'version': '0.16.0'},
+            'cargo_lock_sha256': sha256(lock), 'generator': {'name': 'pycargoebuild', 'version': '0.17.2'},
             'archive': {'filename': archive.name, 'size': archive.stat().st_size, 'sha256': sha256(archive)},
             'git_crates': sync.parse_entries(text), 'licenses': license_expressions(text)}
     return validate_metadata(data, version)

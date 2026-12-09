@@ -61,28 +61,34 @@ prepare_portage() {
 
 prepare_generator() {
   python3 -m venv "$work/venv"
-  env -u GITHUB_TOKEN "$work/venv/bin/python" -m pip install 'pycargoebuild==0.16.0'
-  test "$("$work/venv/bin/python" -c 'import importlib.metadata; print(importlib.metadata.version("pycargoebuild"))')" = 0.16.0
+  env -u GITHUB_TOKEN "$work/venv/bin/python" -m pip install 'pycargoebuild==0.17.2' 'pkgcore==0.12.51' 'pkgdev==0.2.19' 'pkgcheck==0.10.49'
+  test "$("$work/venv/bin/python" -c 'import importlib.metadata; print(importlib.metadata.version("pycargoebuild"))')" = 0.17.2
   docker run --rm --volumes-from zed-independent-portage --entrypoint cat "$GENTOO_STAGE3_IMAGE" /var/db/repos/gentoo/metadata/license-mapping.conf > "$work/license-mapping.conf"
   test -s "$work/license-mapping.conf"
-  summary 'Generator: pycargoebuild 0.16.0'
+  summary 'Generator: pycargoebuild 0.17.2'
 }
 
 cleanup() { docker rm -f zed-independent-portage >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
+update_metadata() {
+  local archive_option="$1"
+  (
+    cd "$source_dir"
+    env -u GITHUB_TOKEN -u GH_TOKEN HOME="$work" "$work/venv/bin/pycargoebuild" \
+      --no-config "$archive_option" --crate-tarball-path "$archive" \
+      --distdir "$work/cache" --license-mapping "$work/license-mapping.conf" \
+      --inplace "$candidate" --no-manifest crates/zed
+  ) 2>&1 | tee "$work/logs/generator.log"
+}
+
 generate() {
-  local generator_start=$SECONDS
-  "$overlay/scripts/ci/run-pycargoebuild.sh" "$work/venv/bin/pycargoebuild" \
-    "$source_dir" "$archive" "$work/cache" "$work/license-mapping.conf" \
-    "$work/generated-zed.ebuild" "$work" 2>&1 | tee "$work/logs/generator.log"
-  summary "pycargoebuild download, repacking and metadata: $((SECONDS - generator_start))s"
+  update_metadata --write-crate-tarball
   PYTHONDONTWRITEBYTECODE=1 python3 "$overlay/scripts/inspect_zed_archive.py" --archive "$archive" --lock "$source_dir/Cargo.lock" | tee -a "$GITHUB_STEP_SUMMARY"
-  grep -F 'Time elapsed during repacking:' "$work/logs/generator.log" | tee -a "$GITHUB_STEP_SUMMARY" || true
   PYTHONDONTWRITEBYTECODE=1 python3 "$overlay/scripts/crates_distribution.py" create \
     --version "$version" --commit "$upstream_commit" --source "$source_dir" \
     --source-archive "$source_archive" --lock "$source_dir/Cargo.lock" --archive "$archive" \
-    --generated "$work/generated-zed.ebuild" --cache "$work/cache" --output "$metadata"
+    --generated "$candidate" --cache "$work/cache" --output "$metadata"
 }
 
 reuse() {
@@ -90,6 +96,7 @@ reuse() {
     --version "$version" --commit "$upstream_commit" --source-archive "$source_archive" \
     --source "$source_dir" --archive "$archive" --metadata "$metadata" \
     --cache "$work/cache" --generated "$work/generated-zed.ebuild"
+  update_metadata --use-crate-tarball
 }
 
 verify_inputs() {
@@ -104,14 +111,20 @@ verify_inputs() {
 }
 
 sync_metadata() {
-  PYTHONDONTWRITEBYTECODE=1 python3 "$overlay/scripts/sync_zed_git_crates.py" --candidate "$candidate" --generated "$work/generated-zed.ebuild" --source "$source_dir" --cache "$work/cache" | tee -a "$GITHUB_STEP_SUMMARY"
+  PYTHONDONTWRITEBYTECODE=1 python3 "$overlay/scripts/sync_zed_git_crates.py" --candidate "$candidate" --generated "$candidate" --source "$source_dir" --cache "$work/cache" | tee -a "$GITHUB_STEP_SUMMARY"
   PYTHONDONTWRITEBYTECODE=1 python3 "$overlay/scripts/crates_distribution.py" rewrite-uri "$candidate"
 }
 
 validate_candidate() {
   cp "$overlay/app-editors/zed/Manifest" "$work/original-Manifest"
-  docker run --rm --volumes-from zed-independent-portage \
-    --mount "type=bind,src=$overlay,dst=/overlay" \
+  (
+    cd "$overlay"
+    env -u GITHUB_TOKEN -u GH_TOKEN "$work/venv/bin/pmaint" sync --import-masters .
+    env -u GITHUB_TOKEN -u GH_TOKEN "$work/venv/bin/pkgdev" manifest --distdir "$work/dist" app-editors/zed
+    env -u GITHUB_TOKEN -u GH_TOKEN "$work/venv/bin/pkgcheck" scan --exit app-editors/zed
+  ) 2>&1 | tee "$work/logs/pkgcore.log"
+  docker run --rm --network none --volumes-from zed-independent-portage:ro \
+    --mount "type=bind,src=$overlay,dst=/overlay,readonly" \
     --mount "type=bind,src=$work,dst=/experiment" \
     --workdir /overlay \
     --env CANDIDATE_VERSION="$version" \
@@ -129,15 +142,13 @@ validate_candidate() {
       printf "%s  %s\n" "$EXPECTED_ARCHIVE_SHA256" "$DISTDIR/zed-${CANDIDATE_VERSION}-overlay-crates.tar.xz" | sha256sum -c -
       printf "%s  %s\n" "$EXPECTED_SOURCE_SHA256" "$DISTDIR/zed-${CANDIDATE_VERSION}.tar.gz" | sha256sum -c -
       start=$SECONDS
-      ebuild "$CANDIDATE_EBUILD" manifest
       printf "%s  %s\n" "$EXPECTED_ARCHIVE_SHA256" "$DISTDIR/zed-${CANDIDATE_VERSION}-overlay-crates.tar.xz" | sha256sum -c -
       printf "%s  %s\n" "$EXPECTED_SOURCE_SHA256" "$DISTDIR/zed-${CANDIDATE_VERSION}.tar.gz" | sha256sum -c -
-      echo "Manifest generation: $((SECONDS-start))s" | tee -a /experiment/logs/timing.txt
       PYTHONDONTWRITEBYTECODE=1 python3 scripts/inspect_zed_archive.py --archive "/experiment/dist/zed-${CANDIDATE_VERSION}-overlay-crates.tar.xz" --manifest /overlay/app-editors/zed/Manifest
       PYTHONDONTWRITEBYTECODE=1 python3 scripts/inspect_zed_archive.py --archive "/experiment/dist/zed-${CANDIDATE_VERSION}.tar.gz" --manifest /overlay/app-editors/zed/Manifest
       PYTHONDONTWRITEBYTECODE=1 python3 scripts/crates_distribution.py preserve-manifest /experiment/original-Manifest /overlay/app-editors/zed/Manifest
       start=$SECONDS
-      emerge -pv --oneshot "=app-editors/zed-${CANDIDATE_VERSION}::zed-overlay"
+      emerge -pv --with-bdeps=y --autounmask=n --oneshot "=app-editors/zed-${CANDIDATE_VERSION}::zed-overlay"
       echo "Portage dependency resolution: $((SECONDS-start))s" | tee -a /experiment/logs/timing.txt
       start=$SECONDS
       PYTHONDONTWRITEBYTECODE=1 python3 scripts/check_zed_cargo_snapshot.py --ebuild "$CANDIDATE_EBUILD" --source "/experiment/source/zed-${CANDIDATE_VERSION}"
@@ -152,9 +163,9 @@ timed 'Upstream source acquisition' acquire_source
 mode="$(PYTHONDONTWRITEBYTECODE=1 python3 "$overlay/scripts/crates_github.py" lookup --version "$version")"
 summary "Result: $mode"
 timed 'Portage environment preparation' prepare_portage
+timed 'Generator and pkgcore environment preparation' prepare_generator
 case "$mode" in
   generation)
-    timed 'Generator environment preparation' prepare_generator
     timed 'Archive generation and validation' generate
     ;;
   reuse) timed 'Archive download and validation' reuse ;;
