@@ -78,8 +78,10 @@ def prepare(tag: str, expected_commit: str, dry_run: bool) -> None:
     overlay_policy.validate_overlay(workspace)
     tree = candidate_tree(workspace, version, removed)
     require(accepted(workspace) == (fallback, version), "Unexpected candidate retention")
-    require(not git(workspace, "diff") and not git(workspace, "ls-files", "--others", "--exclude-standard"),
-            "Unexpected files after candidate preparation")
+    unstaged = git(workspace, "diff", "--name-status", "--no-renames").decode().strip()
+    untracked = git(workspace, "ls-files", "--others", "--exclude-standard").decode().strip()
+    require(not unstaged and not untracked,
+            f"Unexpected files after candidate preparation: unstaged={unstaged!r}; untracked={untracked!r}")
     bundle = temp / "crates-distribution"
     archive_name, metadata_name = distribution.names(version)
     metadata = distribution.read_metadata(bundle / metadata_name, version)
