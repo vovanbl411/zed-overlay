@@ -22,6 +22,7 @@ class HandoffTests(unittest.TestCase):
         subprocess.run(["git", "init", "-q", str(self.root)], check=True)
         git(self.root, "config", "user.name", "test")
         git(self.root, "config", "user.email", "test@example.invalid")
+        git(self.root, "config", "commit.gpgsign", "false")
         self.package = self.root / "app-editors/zed"
         (self.package / "files").mkdir(parents=True)
         for version in ("1.9.0", "1.10.0"):

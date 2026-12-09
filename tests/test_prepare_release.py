@@ -43,6 +43,7 @@ class PrepareTests(unittest.TestCase):
         subprocess.run(["git", "init", "-q", str(self.root)], check=True)
         prepare.git(self.root, "config", "user.name", "test")
         prepare.git(self.root, "config", "user.email", "test@example.invalid")
+        prepare.git(self.root, "config", "commit.gpgsign", "false")
         package = self.root / "app-editors/zed"
         (package / "files").mkdir(parents=True)
         for version in ("1.9.0", "1.10.0"):
