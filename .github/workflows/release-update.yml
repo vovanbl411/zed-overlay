@@ -27,7 +27,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: luciole-release-update
+  group: zed-release-update
   cancel-in-progress: false
 
 jobs:

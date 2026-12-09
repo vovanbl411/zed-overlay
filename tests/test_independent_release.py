@@ -13,13 +13,13 @@ ROOT = Path(__file__).parents[1]
 
 
 class IndependentReleaseTests(unittest.TestCase):
-    def test_reuse_branch_does_not_prepare_or_run_generator(self) -> None:
+    def test_reuse_branch_prepares_tools_without_repacking(self) -> None:
         script = (ROOT / 'scripts/ci/independent-crates.sh').read_text()
         prefix, main = script.split("\nsummary '## Independent crates preparation'", 1)
         overrides = '''
 acquire_source() { :; }
 prepare_portage() { :; }
-prepare_generator() { touch "$MOCK_GENERATOR"; return 99; }
+prepare_generator() { touch "$MOCK_TOOLS"; }
 generate() { touch "$MOCK_GENERATOR"; return 99; }
 reuse() { : > "$archive"; : > "$metadata"; }
 verify_inputs() { :; }
@@ -38,13 +38,15 @@ cleanup() { :; }
             summary.touch()
             env = os.environ.copy()
             env.update(PATH=f'{bindir}:' + env['PATH'], RUNNER_TEMP=str(root),
-                       GITHUB_STEP_SUMMARY=str(summary), MOCK_GENERATOR=str(root / 'generator-ran'))
+                       GITHUB_STEP_SUMMARY=str(summary), MOCK_TOOLS=str(root / 'tools-ready'),
+                       MOCK_GENERATOR=str(root / 'generator-ran'))
             result = subprocess.run(['bash', '-c', prefix + '\n' + overrides +
                                      "\nsummary '## Independent crates preparation'" + main,
                                      'test', '1.2.3', str(root / 'candidate'),
                                      str(root / 'patch'), str(ROOT)],
                                     env=env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((root / 'tools-ready').exists())
             self.assertFalse((root / 'generator-ran').exists())
             self.assertEqual((root / 'zed-independent/logs/result.txt').read_text(), 'reuse\n')
 
@@ -89,6 +91,7 @@ cp "$MOCK_ARCHIVE" "$dest"
             env = os.environ.copy()
             env.update(PATH=f'{binary}:' + env['PATH'], MOCK_ARCHIVE=str(archive),
                        MOCK_URL=str(root / 'url'), MOCK_COMMIT='a' * 40, MOCK_BLOB=blob,
+                       EXPECTED_UPSTREAM_COMMIT='a' * 40,
                        RUNNER_TEMP=str(root), GITHUB_STEP_SUMMARY=str(summary))
             command = ['bash', '-c', acquisition, 'acquire', '1.2.3', str(candidate),
                        str(root / 'patch'), str(ROOT)]
@@ -105,133 +108,54 @@ cp "$MOCK_ARCHIVE" "$dest"
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('Git blob differs', result.stderr)
 
-    def test_generator_failure_propagates(self) -> None:
+    def test_native_generator_modes_and_failure_propagation(self) -> None:
+        script = (ROOT / 'scripts/ci/independent-crates.sh').read_text()
+        prefix = script.split("\nsummary '## Independent crates preparation'", 1)[0]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             binary = root / 'generator'
-            binary.write_text('#!/bin/sh\nexit 42\n')
+            binary.write_text('#!/bin/bash\nprintf "%s\\n" "$@" > "$MOCK_ARGS"\nexit "$MOCK_STATUS"\n')
             binary.chmod(0o755)
-            result = subprocess.run([
-                str(ROOT / 'scripts/ci/run-pycargoebuild.sh'), str(binary), str(root),
-                str(root / 'output.tar.xz'), str(root / 'cache'), str(root / 'license'),
-                str(root / 'generated.ebuild'), str(root),
-            ], capture_output=True, text=True)
-            self.assertEqual(result.returncode, 42)
-            self.assertFalse((root / 'output.tar.xz').exists())
-
-    def run_validation(self, failure: bool, *, normal: bool = False,
-                       production: bool = False) -> tuple[subprocess.CompletedProcess[str], str, bool]:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            fixture = root / 'fixture'
-            (fixture / 'app-editors/zed/files').mkdir(parents=True)
-            (fixture / 'app-editors/zed/zed-1.0.0.ebuild').write_text('base')
-            (fixture / 'app-editors/zed/Manifest').write_text('old manifest')
-            helper = fixture / 'scripts/ci/independent-crates.sh'
-            helper.parent.mkdir(parents=True)
-            helper.write_text('#!/bin/bash\n' + ('exit 23\n' if failure else
-                              'echo new > app-editors/zed/Manifest\nmkdir -p "$RUNNER_TEMP/zed-independent/logs" "$RUNNER_TEMP/crates-distribution"\necho generation > "$RUNNER_TEMP/zed-independent/logs/result.txt"\necho metadata > "$RUNNER_TEMP/crates-distribution/zed-1.1.0-overlay-crates.json"\n'))
-            helper.chmod(0o755)
-            bindir = root / 'bin'
-            bindir.mkdir()
-            git = bindir / 'git'
-            git.write_text('''#!/bin/bash
-case "$3" in
-  ls-files) exit 0 ;;
-  archive) tar -c -C "$MOCK_FIXTURE" . ;;
-  status) exit 0 ;;
-  *) exit 99 ;;
-esac
-''')
-            git.chmod(0o755)
-            python = bindir / 'python3'
-            python.write_text('''#!/bin/bash
-case "$*" in
-  *--prepare*)
-    if [[ "$MOCK_UP_TO_DATE" == 1 ]]; then echo 'Result: up-to-date'; exit 0; fi
-    echo candidate > app-editors/zed/zed-1.1.0.ebuild
-    echo patch > app-editors/zed/files/zed-1.1.0-wayland-only.patch
-    echo 'Result: new-release' ;;
-  *--create-handoff*) touch "$MOCK_HANDOFF" ;;
-  *) exit 0 ;;
-esac
-''')
-            python.chmod(0o755)
-            temp = root / 'runner'
-            temp.mkdir()
-            output = root / 'output'
-            summary = root / 'summary'
-            output.touch()
-            summary.touch()
-            env = os.environ.copy()
-            env.update(PATH=f'{bindir}:' + env['PATH'], GITHUB_WORKSPACE=str(root),
-                       RUNNER_TEMP=str(temp), GITHUB_OUTPUT=str(output),
-                       GITHUB_STEP_SUMMARY=str(summary), GITHUB_SHA='a' * 40,
-                       GENTOO_PORTAGE_IMAGE='image', GENTOO_STAGE3_IMAGE='image',
-                       GITHUB_EVENT_NAME='schedule' if normal or production else 'workflow_dispatch',
-                       INDEPENDENT_VALIDATION='false' if normal or production else 'true',
-                       MOCK_UP_TO_DATE='1' if normal else '0',
-                       MOCK_FIXTURE=str(fixture), MOCK_HANDOFF=str(root / 'published'))
-            result = subprocess.run([str(ROOT / 'scripts/ci/validate-release-candidate.sh')],
-                                    env=env, capture_output=True, text=True)
-            return result, output.read_text(), (root / 'published').exists()
-
-    def test_validation_only_never_creates_handoff(self) -> None:
-        result, output, handoff = self.run_validation(False)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(output, 'handoff_ready=false\n')
-        self.assertFalse(handoff)
-
-    def test_validation_failure_propagates_and_never_creates_handoff(self) -> None:
-        result, output, handoff = self.run_validation(True)
-        self.assertEqual(result.returncode, 23, result.stderr)
-        self.assertEqual(output, 'handoff_ready=false\n')
-        self.assertFalse(handoff)
-
-    def test_normal_up_to_date_run_preserves_handoff_behavior(self) -> None:
-        result, output, handoff = self.run_validation(False, normal=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(output, 'handoff_ready=false\n')
-        self.assertFalse(handoff)
-
-    def test_production_new_release_requires_validated_archive_handoff(self) -> None:
-        result, output, handoff = self.run_validation(False, production=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertRegex(output, r'^handoff_ready=false\narchive_mode=generation\nmetadata_sha256=[0-9a-f]{64}\nhandoff_ready=true\n$')
-        self.assertTrue(handoff)
-
-    def test_workflow_adds_independent_guards_without_write_permissions(self) -> None:
-        workflow = (ROOT / '.github/workflows/zed-release-watcher.yml').read_text()
-        self.assertIn('timeout-minutes: 90', workflow)
-        self.assertGreaterEqual(workflow.count("!(github.event_name == 'workflow_dispatch' && inputs.independent_validation)"), 3)
-        self.assertEqual(workflow.count('contents: write'), 1)
-        self.assertEqual(workflow.count('pull-requests: write'), 1)
-
-    def test_existing_pr_and_unexpected_branch_never_push(self) -> None:
-        script = (ROOT / 'scripts/ci/publish-release-pr.sh').read_text().rsplit('\nmain "$@"', 1)[0]
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            summary = root / 'summary'
-            summary.touch()
-            env = os.environ.copy()
-            env.update(GITHUB_TOKEN='test-token', GITHUB_API_URL='https://api.github.com',
-                       GITHUB_REPOSITORY='vovanbl411/zed-overlay', GITHUB_REPOSITORY_OWNER='vovanbl411',
-                       GITHUB_STEP_SUMMARY=str(summary), RUNNER_TEMP=str(root), BRANCH='automation/zed-v1.2.3',
-                       CANDIDATE_VERSION='1.2.3', PATCH_CREATED='true', ARCHIVE_MODE='generation',
-                       PUBLICATION_RESULT='generation', DISTRIBUTION_BUNDLE=str(root), MARKER=str(root / 'push'))
-            common = '''
-validate_release_diff() { :; }
-commit_and_push_branch() { touch "$MARKER"; }
-create_draft_pr() { touch "$MARKER"; }
+            for mode, status in (('--write-crate-tarball', 0), ('--use-crate-tarball', 0),
+                                 ('--write-crate-tarball', 42)):
+                with self.subTest(mode=mode, status=status):
+                    runner = root / f'runner-{mode[2:]}-{status}'
+                    runner.mkdir()
+                    candidate = root / 'candidate.ebuild'
+                    candidate.touch()
+                    env = {**os.environ, 'RUNNER_TEMP': str(runner), 'GITHUB_STEP_SUMMARY': str(root / 'summary'),
+                           'MOCK_ARGS': str(root / 'args'), 'MOCK_STATUS': str(status),
+                           'MOCK_BINARY': str(binary), 'MOCK_MODE': mode}
+                    run = '''
+cleanup() { :; }
+mkdir -p "$source_dir" "$work/venv/bin"
+ln -s "$MOCK_BINARY" "$work/venv/bin/pycargoebuild"
+update_metadata "$MOCK_MODE"
 '''
-            for existing in (True, False):
-                override = common + ('\nfind_existing_pr() { existing_pr_url="https://example.invalid/pr"; }\n'
-                                     if existing else
-                                     '\nfind_existing_pr() { existing_pr_url=""; }\ngithub_api() { printf 200; }\n')
-                result = subprocess.run(['bash', '-c', script + override + '\nmain\n'],
-                                        env=env, capture_output=True, text=True)
-                self.assertEqual(result.returncode, 0 if existing else 1, result.stderr)
-                self.assertFalse((root / 'push').exists())
+                    result = subprocess.run(['bash', '-c', prefix + run, 'test', '1.2.3',
+                                             str(candidate), str(root / 'patch'), str(ROOT)],
+                                            env=env, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    args = (root / 'args').read_text().splitlines()
+                    self.assertIn(mode, args)
+                    self.assertIn('--no-manifest', args)
+                    self.assertEqual(args[args.index('--inplace') + 1], str(candidate))
+                    self.assertNotIn('--output', args)
+
+    def test_workflows_keep_discovery_and_prepare_read_only(self) -> None:
+        watcher = (ROOT / '.github/workflows/release-watcher.yml').read_text()
+        update = (ROOT / '.github/workflows/release-update.yml').read_text()
+        discover = watcher.split('\n  update:', 1)[0]
+        prepare = update.split('\n  publish:', 1)[0]
+        self.assertNotIn('contents: write', discover)
+        self.assertNotIn('contents: write', prepare)
+        self.assertNotIn('pull-requests: write', prepare)
+        self.assertIn('timeout-minutes: 90', prepare)
+        self.assertIn('!inputs.dry_run', update)
+        self.assertIn("needs.prepare.result == 'success'", update)
+        self.assertIn('digest-mismatch: error', update)
+        self.assertIn('group: zed-release-update', update)
+        self.assertIn('group: zed-release-watcher', watcher)
 
 
 if __name__ == '__main__':

@@ -14,7 +14,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: luciole-release-watcher
+  group: zed-release-watcher
   cancel-in-progress: false
 
 jobs:

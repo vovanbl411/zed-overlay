@@ -90,6 +90,12 @@ class DistributionTests(Fixture):
         self.assertEqual(d.read_metadata(self.metadata, VERSION), self.data)
         self.assertEqual(d.validate_bundle(self.bundle, VERSION, self.candidate, self.manifest, self.metadata_sha), self.data)
 
+    def test_accepts_previous_generator_metadata(self):
+        data = copy.deepcopy(self.data)
+        self.assertEqual(data['generator']['version'], '0.17.2')
+        data['generator']['version'] = '0.16.0'
+        self.assertEqual(d.validate_metadata(data, VERSION), data)
+
     def test_license_expression_is_preserved_as_data(self):
         text = 'LICENSE="GPL-3+"\nLICENSE+="\n  || ( MIT Apache-2.0 )\n"\n'
         self.assertEqual(d.license_expressions(text), ['GPL-3+', '|| ( MIT Apache-2.0 )'])
@@ -129,7 +135,7 @@ class DistributionTests(Fixture):
         with self.assertRaisesRegex(ValueError, 'metadata'):
             d.validate_archive(self.data, self.archive)
 
-    def test_rejects_bundle_symlink_extra_git_and_manifest_mismatch(self):
+    def test_rejects_bundle_symlink_git_and_manifest_mismatch(self):
         external = self.root / 'external.json'
         external.write_bytes(self.metadata.read_bytes())
         self.metadata.unlink()
@@ -172,13 +178,19 @@ class DistributionTests(Fixture):
         previous = self.root / 'zed-1.2.2.ebuild'
         previous.write_text(self.candidate.read_text() + 'WEBRTC_COMMIT="abc"\n')
         self.candidate.write_text(previous.read_text())
-        old = distribution_names = d.distfile_names(previous)
+        old = d.distfile_names(previous)
         new = d.distfile_names(self.candidate)
         lines = {name: f'DIST {name} 3 SHA512 abc' for name in old | new}
-        before.write_text('\n'.join(lines[name] for name in old | {'obsolete.tar.gz'} if name in lines) + '\nDIST obsolete.tar.gz 3 SHA512 abc\n')
-        after.write_text('\n'.join(lines[name] for name in old | new) + '\n')
+        before.write_text('\n'.join(lines[name] for name in sorted(old)) + '\nDIST obsolete.tar.gz 3 SHA512 abc\n')
+        after.write_text('\n'.join(lines[name] for name in sorted(old | new)) + '\n')
         d.verify_rotation_manifest(before, after, previous, self.candidate)
-        after.write_text(after.read_text().replace('SHA512 abc', 'SHA512 bad'))
+        valid = after.read_text()
+        for invalid in (valid + 'DIST obsolete.tar.gz 3 SHA512 abc\n',
+                        '\n'.join(line for line in valid.splitlines() if not line.startswith('DIST zed-1.2.2.tar.gz ')) + '\n'):
+            after.write_text(invalid)
+            with self.assertRaisesRegex(ValueError, 'two retained ebuilds'):
+                d.verify_rotation_manifest(before, after, previous, self.candidate)
+        after.write_text(valid.replace('SHA512 abc', 'SHA512 bad'))
         with self.assertRaisesRegex(ValueError, 'changed'):
             d.verify_rotation_manifest(before, after, previous, self.candidate)
 
@@ -250,6 +262,17 @@ class GitHubTests(Fixture):
                 with self.assertRaises(gh.GitHubError): gh.lookup(client, VERSION)
         with patch.object(gh.subprocess, 'run', side_effect=OSError('offline')):
             with self.assertRaises(gh.GitHubError): gh.lookup(client, VERSION)
+
+    def test_gh_api_distinguishes_404_from_transport_error(self):
+        client = gh.Client('test-token')
+        for status, code in ((200, 0), (404, 1)):
+            result = subprocess.CompletedProcess([], code, stdout=f"HTTP/2.0 {status} Status\r\n\r\n{{}}".encode())
+            with patch.object(gh.subprocess, 'run', return_value=result) as run:
+                self.assertEqual(client.api('/repos/example/test'), (status, {} if status == 200 else None))
+                self.assertEqual(run.call_args.args[0][:4], ['gh', 'api', '--include', '--method'])
+        with patch.object(gh.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1, stdout=b'')):
+            with self.assertRaises(gh.GitHubError):
+                client.api('/repos/example/test')
 
     def test_published_reuse_and_missing_assets(self):
         client = FakeClient(self.assets(), 'published')
