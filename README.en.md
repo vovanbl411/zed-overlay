@@ -74,19 +74,79 @@ emerge -pvuDN @world
 sudo emerge -avuDN @world
 ```
 
+## Versions and rollback
+
+The overlay retains two stable Zed releases: current and previous. Accepting a
+new release removes the obsolete ebuild, its Wayland-only patch, and Manifest
+records no longer used. Previously published crates archives are not deleted.
+Stable upstream tags are ordered numerically.
+
+To roll back, select the previous version from `app-editors/zed/` and preview
+the installation plan first (example for 1.30.2):
+
+```sh
+emerge -pv --oneshot '=app-editors/zed-1.30.2::zed-overlay'
+sudo emerge -av --oneshot '=app-editors/zed-1.30.2::zed-overlay'
+```
+
+`--oneshot` preserves the existing world entry. Without masking the newer
+version, a subsequent update may install it again.
+
 ## Scope and validation
 
 The patch removes X11 from Zed's production features and disables local screen
-capture on Linux. Do not enable `scap/wayland` without a separate decision that
-accounts for its PipeWire/scap dependency chain.
+capture on Linux. Do not enable `scap/wayland` without a separate decision
+accounting for its PipeWire/scap dependency chain. The build uses the overlay's
+own crates archives and local Git dependency substitutions for offline Cargo.
 
-CI checks release preparation, dependencies, and patch application. It does not
-build Zed or check runtime behavior. A new release still needs a manual Gentoo
-build, linkage checks with `scanelf` and `lddtree`, and a native Wayland startup
-check before it is considered runtime-validated.
+Regular CI checks overlay policy, shell syntax and unit tests. Release
+preparation also checks sources, Manifest, Gentoo metadata, Cargo.lock, WebRTC,
+Portage dependency resolution and patch applicability. Full build and runtime
+checks are performed manually by the owner.
+Version 1.21.0 is a historical runtime-validated baseline on amd64; this does
+not establish acceptance of newer releases. The arm64 build and runtime remain
+unverified, although the ebuild carries the `~arm64` keyword.
 
-Version 1.21.0 passed these checks on amd64. The arm64 build and runtime have
-not been tested, although the ebuild carries the `~arm64` keyword.
+## Automation
 
-See [CI and security](docs/CI_AND_SECURITY.en.md) for the automated release checks
-and their validation limits.
+Local adaptation of [Gentoo Overlay Standard v0.5](https://github.com/vovanbl411/gentoo-overlay-standard/blob/5a471980b05a351bf57b7b60e6ebf0b2a8aa46c8/STANDARD.md):
+Discover → Prepare → Publish → Draft PR → CI → owner decision.
+There is no automatic merge. Preparation uses read-only permissions; publication
+is allowed only from a trusted workflow on `main`.
+
+- [Automation and recovery](docs/AUTOMATION.en.md).
+- [CI and security](docs/CI_AND_SECURITY.en.md).
+
+## Engineering handbook
+
+[Zed Overlay — Under the Hood](docs/index.md) describes the historical
+automation architecture using the update from Zed 1.27.0 to 1.28.1. The first
+chapter introduces the release watcher and contains an interactive learning lab.
+The handbook records the architecture before v0.5; it is not the current
+maintenance procedure.
+
+For a local preview using [mise](https://mise.jdx.dev/), run from the repository root:
+
+```sh
+mise trust
+mise install
+mise run docs:preview
+```
+
+Open [http://127.0.0.1:4000/zed-overlay/](http://127.0.0.1:4000/zed-overlay/).
+Jekyll rebuilds the site when files in `docs/` change. `mise run docs:build`
+builds the site in `_site/` without starting a server.
+
+For a manual preview with Ruby, Jekyll 3.10 and Python 3:
+
+```sh
+preview_dir="$(mktemp -d)"
+jekyll build --safe --source docs --destination "$preview_dir/zed-overlay"
+python3 -m http.server 4000 --bind 127.0.0.1 --directory "$preview_dir"
+```
+
+Use the same address. Rerun `jekyll build` after edits.
+
+Wrap GitHub Actions expressions in handbook Markdown, including their enclosing
+code fence, in the Liquid raw/endraw tags to preserve the expressions during
+Jekyll processing.

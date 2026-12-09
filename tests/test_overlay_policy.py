@@ -46,6 +46,8 @@ def create_overlay(root: Path) -> None:
     (package_dir / "files/zed-1.15.0-wayland-only.patch").write_text(
         VALID_PATCH, encoding="utf-8"
     )
+    (package_dir / "zed-1.14.0.ebuild").write_bytes((package_dir / "zed-1.15.0.ebuild").read_bytes())
+    (package_dir / "files/zed-1.14.0-wayland-only.patch").write_text(VALID_PATCH)
 
 
 class OverlayPolicyTests(unittest.TestCase):
@@ -61,6 +63,11 @@ class OverlayPolicyTests(unittest.TestCase):
         ebuilds = validate_overlay(REPOSITORY_ROOT)
 
         self.assertTrue(ebuilds)
+
+    def test_rejects_missing_fallback(self) -> None:
+        (self.root / "app-editors/zed/zed-1.14.0.ebuild").unlink()
+        with self.assertRaisesRegex(OverlayPolicyError, "exactly two"):
+            validate_overlay(self.root, tracked_paths=())
 
     def test_reads_nul_separated_tracked_paths(self) -> None:
         tracked_paths_file = self.root / "tracked-paths"

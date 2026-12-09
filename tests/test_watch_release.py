@@ -1,19 +1,19 @@
 from __future__ import annotations
 
 import importlib.util
-import io
-import json
 import sys
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 
-SCRIPT_PATH = Path(__file__).parents[1] / "scripts" / "watch_zed_release.py"
+SCRIPT_PATH = Path(__file__).parents[1] / "scripts" / "watch_release.py"
+sys.path.insert(0, str(SCRIPT_PATH.parent))
 # Загружаем автономный watcher по пути, не устанавливая пакет и не меняя
 # CLI entry point, который используется в CI.
-SPEC = importlib.util.spec_from_file_location("watch_zed_release", SCRIPT_PATH)
+SPEC = importlib.util.spec_from_file_location("watch_release", SCRIPT_PATH)
 assert SPEC is not None and SPEC.loader is not None
 WATCHER = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = WATCHER
@@ -34,23 +34,6 @@ def create_overlay(root: Path, versions: tuple[str, ...] = ("1.15.0",)) -> None:
     package_dir.mkdir(parents=True)
     for version in versions:
         (package_dir / f"zed-{version}.ebuild").touch()
-
-
-class FakeResponse:
-    # Подмена повторяет интерфейс urlopen: context manager, status и поток байтов.
-    # Так тесты проверяют ответы API, не обращаясь к сети.
-    def __init__(self, body: bytes, *, status: int = 200) -> None:
-        self.body = io.BytesIO(body)
-        self.status = status
-
-    def __enter__(self) -> "FakeResponse":
-        return self
-
-    def __exit__(self, exc_type: object, exc: object, traceback: object) -> bool:
-        return False
-
-    def read(self, size: int = -1) -> bytes:
-        return self.body.read(size)
 
 
 class WatchZedReleaseTests(unittest.TestCase):
@@ -121,25 +104,15 @@ class WatchZedReleaseTests(unittest.TestCase):
             WATCHER.latest_packaged_ebuild(empty_root)
 
     def test_rejects_invalid_json_and_response_shape(self) -> None:
-        client = WATCHER.GitHubClient()
-        for body in (b"{", json.dumps({"tag_name": "v1.16.0"}).encode()):
-            with self.subTest(body=body):
-                with patch.object(WATCHER, "urlopen", return_value=FakeResponse(body)):
-                    with self.assertRaises(WATCHER.WatcherError):
-                        client.fetch_releases()
+        for body in ("{", '{"tag_name":"v1.16.0"}'):
+            with self.subTest(body=body), patch.object(WATCHER.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=body)):
+                with self.assertRaises(WATCHER.WatcherError):
+                    WATCHER.fetch_releases()
 
     def test_rejects_network_and_api_failures(self) -> None:
-        client = WATCHER.GitHubClient()
-        failures = (
-            WATCHER.URLError("offline"),
-            WATCHER.HTTPError(WATCHER.RELEASES_URL, 503, "unavailable", None, None),
-            TimeoutError("timed out"),
-        )
-        for failure in failures:
-            with self.subTest(failure=type(failure).__name__):
-                with patch.object(WATCHER, "urlopen", side_effect=failure):
-                    with self.assertRaises(WATCHER.WatcherError):
-                        client.fetch_releases()
+        with patch.object(WATCHER.subprocess, "run", side_effect=subprocess.CalledProcessError(1, ["gh"])):
+            with self.assertRaises(WATCHER.WatcherError):
+                WATCHER.fetch_releases()
 
     def test_rejects_when_no_suitable_stable_upstream_release_exists(self) -> None:
         with self.assertRaisesRegex(WATCHER.WatcherError, "no suitable stable"):

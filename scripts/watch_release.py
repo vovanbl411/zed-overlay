@@ -10,12 +10,12 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+import subprocess
+from prepare_release import resolve_tag
+from release_handoff import accepted
 
 
 UPSTREAM_REPOSITORY = "zed-industries/zed"
-RELEASES_URL = f"https://api.github.com/repos/{UPSTREAM_REPOSITORY}/releases?per_page=100"
 PACKAGE_DIRECTORY = Path("app-editors/zed")
 EBUILD_PATTERN = re.compile(r"^zed-(\d+)\.(\d+)\.(\d+)\.ebuild$")
 TAG_PATTERN = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
@@ -103,41 +103,24 @@ def latest_stable_release(payload: object) -> Release:
     return max(releases, key=lambda release: release.version)
 
 
-class GitHubClient:
-    """Small read-only GitHub REST client for Zed release discovery."""
+def gh_api(endpoint: str, *fields: str, paginate: bool = False) -> object:
+    command = ["gh", "api", "--method", "GET", endpoint]
+    if paginate:
+        command.extend(("--paginate", "--slurp"))
+    for field in fields:
+        command.extend(("-f", field))
+    try:
+        return json.loads(subprocess.run(command, check=True, capture_output=True,
+                                         text=True, timeout=60).stdout)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise WatcherError(f"GitHub API request failed: {endpoint}") from error
 
-    def fetch_releases(self) -> list[Any]:
-        """Fetch the public release list without requiring authentication."""
-        headers = {
-            "Accept": "application/vnd.github+json",
-            "User-Agent": "zed-overlay-release-watcher",
-            "X-GitHub-Api-Version": "2022-11-28",
-        }
-        token = os.environ.get("GITHUB_TOKEN")
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-        request = Request(RELEASES_URL, headers=headers)
-        try:
-            # URL задан константой для официального HTTPS API GitHub, а не берётся
-            # из пользовательского ввода; noqa отмечает именно этот безопасный вызов.
-            with urlopen(request, timeout=15) as response:  # noqa: S310
-                status = getattr(response, "status", 200)
-                if not isinstance(status, int) or not 200 <= status < 300:
-                    raise WatcherError(f"GitHub API request failed with HTTP {status}.")
-                payload = json.load(response)
-        except HTTPError as error:
-            raise WatcherError(
-                f"GitHub API request failed with HTTP {error.code}."
-            ) from error
-        except URLError as error:
-            raise WatcherError("GitHub API request failed due to a network error.") from error
-        except OSError as error:
-            raise WatcherError("GitHub API request failed due to a network error.") from error
-        except (json.JSONDecodeError, UnicodeDecodeError) as error:
-            raise WatcherError("GitHub API returned invalid JSON.") from error
-        if not isinstance(payload, list):
-            raise WatcherError("GitHub API returned an invalid releases response.")
-        return payload
+
+def fetch_releases() -> list:
+    pages = gh_api(f"repos/{UPSTREAM_REPOSITORY}/releases", "per_page=100", paginate=True)
+    if not isinstance(pages, list) or not pages or not all(isinstance(page, list) for page in pages):
+        raise WatcherError("Invalid release listing")
+    return [release for page in pages for release in page]
 
 
 def watch(repository_root: Path, releases: object) -> WatchResult:
@@ -160,16 +143,42 @@ def result_lines(result: WatchResult) -> tuple[str, ...]:
 
 
 def main() -> int:
-    """Run one read-only GitHub release check."""
-    argparse.ArgumentParser(description=__doc__).parse_args()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--result-json", required=True, type=Path)
+    parser.add_argument("--github-output", type=Path)
+    parser.add_argument("--summary", type=Path)
+    args = parser.parse_args()
     try:
-        releases = GitHubClient().fetch_releases()
-        result = watch(Path(__file__).resolve().parents[1], releases)
-    except WatcherError as error:
-        print(f"Release watcher error: {error}", file=sys.stderr)
+        root = Path(__file__).resolve().parents[1]
+        accepted(root)
+        result = watch(root, fetch_releases())
+        tag = result.upstream_release.tag
+        commit = resolve_tag(tag)
+        outcome = result.outcome
+        if outcome == "new-release":
+            pages = gh_api("repos/vovanbl411/zed-overlay/pulls", "state=open", "per_page=100", paginate=True)
+            if not isinstance(pages, list) or not pages or not all(isinstance(page, list) for page in pages):
+                raise WatcherError("Incomplete open PR listing")
+            if any(pull["title"] == f"[release-bump] Zed {tag}" or
+                   (pull["head"]["ref"].startswith("automation/zed-") and
+                    (pull["head"].get("repo") or {}).get("full_name") == "vovanbl411/zed-overlay")
+                   for page in pages for pull in page):
+                outcome = "already-reported"
+        evidence = {"outcome": outcome, "release_tag": tag, "commit": commit}
+        args.result_json.write_text(json.dumps(evidence) + "\n")
+        if args.github_output:
+            with args.github_output.open("a") as out:
+                print(f"has_update={str(outcome == 'new-release').lower()}\nrelease_tag={tag}\ntarget_commit_sha={commit}", file=out)
+        summary = "\n".join((*result_lines(result), f"Discover: {outcome}; commit: {commit}"))
+        print(summary)
+        if args.summary:
+            with args.summary.open("a") as out:
+                print(summary, file=out)
+        return 0
+    except (WatcherError, RuntimeError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        print(f"Discover failed: {error}", file=sys.stderr)
         return 1
-    print("\n".join(result_lines(result)))
-    return 0
 
 
 if __name__ == "__main__":

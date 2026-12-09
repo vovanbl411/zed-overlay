@@ -4,7 +4,24 @@ This repository maintains the `zed-overlay` Gentoo overlay for a native Zed
 build. Its current stable ebuild is based on the official Gentoo ebuild and
 adapted for a Wayland-only production feature graph.
 
+## Sources of truth
+
+- This repository defines packaging, Wayland-only policy, release automation
+  and accepted project decisions.
+- Follow the local adaptation of [Gentoo Overlay Standard v0.5](https://github.com/vovanbl411/gentoo-overlay-standard/blob/5a471980b05a351bf57b7b60e6ebf0b2a8aa46c8/STANDARD.md).
+- README and docs/AUTOMATION.md describe current maintenance; CHECKPOINT.md
+  records verified state and remaining acceptance gates.
+- The Under the Hood handbook describes the historical pre-v0.5 architecture.
+
 ## Working rules
+
+- Retain the current and previous stable ebuild/patch pair and their exact
+  Manifest distfiles. Do not remove historical published crates assets as part
+  of package rotation.
+- Keep Discover and Prepare read-only and Publish restricted to a verified
+  candidate from main. Do not bypass conflicts or overwrite published assets.
+- Preserve the Cargo offline workaround and WebRTC checks unless new evidence
+  supports a separate change. Use native tooling where it meets the requirements.
 
 - Keep changes within the requested scope. Prefer the smallest change that can
   be verified with an explicit gate.

@@ -9,14 +9,13 @@ import sys
 import tarfile
 import tempfile
 import unittest
-import urllib.error
+import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parents[1] / 'scripts'))
 import crates_distribution as d
 import crates_github as gh
-import release_handoff
 import sync_zed_git_crates as sync
 
 VERSION = '1.2.3'
@@ -82,14 +81,20 @@ checksum = "abc"
         (package / 'Manifest').write_text(f'DIST {self.archive.name} {len(payload)} BLAKE2B {hashlib.blake2b(payload).hexdigest()} SHA512 {hashlib.sha512(payload).hexdigest()}\n')
         self.base_manifest = self.root / 'base-Manifest'
         self.base_manifest.write_text((package / 'Manifest').read_text())
-        self.handoff = self.root / 'handoff'
-        release_handoff.create_release_handoff(overlay, self.handoff, VERSION, BASE)
+        self.candidate = candidate
+        self.manifest = package / 'Manifest'
 
 
 class DistributionTests(Fixture):
     def test_metadata_round_trip_and_bundle(self):
         self.assertEqual(d.read_metadata(self.metadata, VERSION), self.data)
-        self.assertEqual(d.validate_bundle(self.bundle, self.handoff, BASE, self.base_manifest, self.metadata_sha), self.data)
+        self.assertEqual(d.validate_bundle(self.bundle, VERSION, self.candidate, self.manifest, self.metadata_sha), self.data)
+
+    def test_accepts_previous_generator_metadata(self):
+        data = copy.deepcopy(self.data)
+        self.assertEqual(data['generator']['version'], '0.17.2')
+        data['generator']['version'] = '0.16.0'
+        self.assertEqual(d.validate_metadata(data, VERSION), data)
 
     def test_license_expression_is_preserved_as_data(self):
         text = 'LICENSE="GPL-3+"\nLICENSE+="\n  || ( MIT Apache-2.0 )\n"\n'
@@ -130,34 +135,29 @@ class DistributionTests(Fixture):
         with self.assertRaisesRegex(ValueError, 'metadata'):
             d.validate_archive(self.data, self.archive)
 
-    def test_rejects_bundle_symlink_extra_git_and_manifest_mismatch(self):
-        other = self.bundle / 'extra'
-        other.write_text('extra')
-        with self.assertRaises(ValueError): d.validate_bundle(self.bundle, self.handoff, BASE, self.base_manifest, self.metadata_sha)
-
-        other.unlink()
+    def test_rejects_bundle_symlink_git_and_manifest_mismatch(self):
         external = self.root / 'external.json'
         external.write_bytes(self.metadata.read_bytes())
         self.metadata.unlink()
         self.metadata.symlink_to(external)
-        with self.assertRaises(ValueError): d.validate_bundle(self.bundle, self.handoff, BASE, self.base_manifest, self.metadata_sha)
+        with self.assertRaises(ValueError): d.validate_bundle(self.bundle, VERSION, self.candidate, self.manifest, self.metadata_sha)
         self.metadata.unlink()
         self.metadata.write_bytes(external.read_bytes())
-        candidate = self.handoff / f'app-editors/zed/zed-{VERSION}.ebuild'
+        candidate = self.candidate
         old = candidate.read_text()
         candidate.write_text(old.replace(REV, 'd' * 40))
-        with self.assertRaisesRegex(ValueError, 'GIT_CRATES'): d.validate_bundle(self.bundle, self.handoff, BASE, self.base_manifest, self.metadata_sha)
+        with self.assertRaisesRegex(ValueError, 'GIT_CRATES'): d.validate_bundle(self.bundle, VERSION, self.candidate, self.manifest, self.metadata_sha)
         candidate.write_text(old)
-        manifest = self.handoff / 'app-editors/zed/Manifest'
+        manifest = self.manifest
         manifest.write_text(manifest.read_text().replace('BLAKE2B ', 'BLAKE2B 0'))
-        with self.assertRaises(ValueError): d.validate_bundle(self.bundle, self.handoff, BASE, self.base_manifest, self.metadata_sha)
+        with self.assertRaises(ValueError): d.validate_bundle(self.bundle, VERSION, self.candidate, self.manifest, self.metadata_sha)
 
     def test_bundle_rejects_metadata_modified_after_check(self):
         modified = copy.deepcopy(self.data)
         modified['licenses'] = ['Apache-2.0']
         self.metadata.write_text(json.dumps(modified))
         with self.assertRaisesRegex(ValueError, 'Metadata digest mismatch'):
-            d.validate_bundle(self.bundle, self.handoff, BASE, self.base_manifest, self.metadata_sha)
+            d.validate_bundle(self.bundle, VERSION, self.candidate, self.manifest, self.metadata_sha)
 
     def test_uri_migration_and_existing_manifest(self):
         path = self.root / 'candidate'
@@ -173,22 +173,26 @@ class DistributionTests(Fixture):
                     f'SRC_URI="\n{d.SOURCE_URI}\n{d.OVERLAY_URI}\n"\nSRC_URI+="https://example.com/x"\n'):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 d.validate_uri(bad, allow_legacy=False)
+    def test_rotation_retains_shared_and_previous_distfiles(self):
         before, after = self.root / 'old', self.root / 'new'
-        before.write_text('DIST old.tar.gz 3 SHA512 abc\n')
-        after.write_text(before.read_text() + 'DIST new.tar.gz 3 SHA512 def\n')
-        d.preserve_manifest(before, after)
-        after.write_text('DIST old.tar.gz 3 SHA512 bad\n')
-        with self.assertRaisesRegex(ValueError, 'changed'): d.preserve_manifest(before, after)
-
-    def test_bundle_rejects_changed_existing_manifest_record(self):
-        prior = 'DIST older.tar.gz 3 SHA512 previous\n'
-        self.base_manifest.write_text(self.base_manifest.read_text() + prior)
-        candidate_manifest = self.handoff / 'app-editors/zed/Manifest'
-        candidate_manifest.write_text(candidate_manifest.read_text() + prior)
-        d.validate_bundle(self.bundle, self.handoff, BASE, self.base_manifest, self.metadata_sha)
-        candidate_manifest.write_text(candidate_manifest.read_text().replace('previous', 'changed'))
-        with self.assertRaisesRegex(ValueError, 'Existing Manifest distfile changed'):
-            d.validate_bundle(self.bundle, self.handoff, BASE, self.base_manifest, self.metadata_sha)
+        previous = self.root / 'zed-1.2.2.ebuild'
+        previous.write_text(self.candidate.read_text() + 'WEBRTC_COMMIT="abc"\n')
+        self.candidate.write_text(previous.read_text())
+        old = d.distfile_names(previous)
+        new = d.distfile_names(self.candidate)
+        lines = {name: f'DIST {name} 3 SHA512 abc' for name in old | new}
+        before.write_text('\n'.join(lines[name] for name in sorted(old)) + '\nDIST obsolete.tar.gz 3 SHA512 abc\n')
+        after.write_text('\n'.join(lines[name] for name in sorted(old | new)) + '\n')
+        d.verify_rotation_manifest(before, after, previous, self.candidate)
+        valid = after.read_text()
+        for invalid in (valid + 'DIST obsolete.tar.gz 3 SHA512 abc\n',
+                        '\n'.join(line for line in valid.splitlines() if not line.startswith('DIST zed-1.2.2.tar.gz ')) + '\n'):
+            after.write_text(invalid)
+            with self.assertRaisesRegex(ValueError, 'two retained ebuilds'):
+                d.verify_rotation_manifest(before, after, previous, self.candidate)
+        after.write_text(valid.replace('SHA512 abc', 'SHA512 bad'))
+        with self.assertRaisesRegex(ValueError, 'changed'):
+            d.verify_rotation_manifest(before, after, previous, self.candidate)
 
 
 class FakeClient:
@@ -226,11 +230,9 @@ class FakeClient:
             return 200, self.release()
         raise AssertionError((method, path))
 
-    def request(self, url, *, method='GET', payload=None, **kwargs):
-        self.events.append((method, url))
-        name = url.split('name=')[1]
-        self.assets[name] = payload
-        return 201, b''
+    def upload(self, release_id, path):
+        self.events.append(('POST', f'https://uploads.github.com/{release_id}?name={path.name}'))
+        self.assets[path.name] = path.read_bytes()
 
     def download(self, url, path, *, auth=False):
         self.events.append(('DOWNLOAD_AUTH' if auth else 'DOWNLOAD_PUBLIC', url))
@@ -255,11 +257,22 @@ class GitHubTests(Fixture):
     def test_api_auth_rate_limit_and_network_errors_fail_closed(self):
         client = gh.Client('test-token')
         for status in (401, 403, 429, 500):
-            failure = urllib.error.HTTPError('https://api.github.com/', status, 'error', {}, None)
-            with self.subTest(status=status), patch.object(client.opener, 'open', side_effect=failure):
+            failure = subprocess.CompletedProcess([], 1, stdout=f"HTTP/2.0 {status} Error\r\n\r\n{{}}".encode())
+            with self.subTest(status=status), patch.object(gh.subprocess, 'run', return_value=failure):
                 with self.assertRaises(gh.GitHubError): gh.lookup(client, VERSION)
-        with patch.object(client.opener, 'open', side_effect=urllib.error.URLError('offline')):
+        with patch.object(gh.subprocess, 'run', side_effect=OSError('offline')):
             with self.assertRaises(gh.GitHubError): gh.lookup(client, VERSION)
+
+    def test_gh_api_distinguishes_404_from_transport_error(self):
+        client = gh.Client('test-token')
+        for status, code in ((200, 0), (404, 1)):
+            result = subprocess.CompletedProcess([], code, stdout=f"HTTP/2.0 {status} Status\r\n\r\n{{}}".encode())
+            with patch.object(gh.subprocess, 'run', return_value=result) as run:
+                self.assertEqual(client.api('/repos/example/test'), (status, {} if status == 200 else None))
+                self.assertEqual(run.call_args.args[0][:4], ['gh', 'api', '--include', '--method'])
+        with patch.object(gh.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1, stdout=b'')):
+            with self.assertRaises(gh.GitHubError):
+                client.api('/repos/example/test')
 
     def test_published_reuse_and_missing_assets(self):
         client = FakeClient(self.assets(), 'published')
@@ -275,7 +288,7 @@ class GitHubTests(Fixture):
         (out / 'cache').mkdir(parents=True)
         with self.assertRaises(ValueError):
             gh.prepare_reuse(client, VERSION, COMMIT, self.source_archive, self.source,
-                             out / self.archive.name, out / self.metadata.name, out / 'cache', out / 'generated.ebuild')
+                             out / self.archive.name, out / self.metadata.name)
         self.assertFalse(any('/archive/' in event[1] for event in client.events))
 
     def test_reuse_rejects_published_archive_that_disagrees_with_metadata(self):
@@ -286,7 +299,7 @@ class GitHubTests(Fixture):
         (out / 'cache').mkdir(parents=True)
         with self.assertRaisesRegex(ValueError, 'Archive does not match metadata'):
             gh.prepare_reuse(client, VERSION, COMMIT, self.source_archive, self.source,
-                             out / self.archive.name, out / self.metadata.name, out / 'cache', out / 'generated.ebuild')
+                             out / self.archive.name, out / self.metadata.name)
         self.assertFalse(any('/archive/' in event[1] for event in client.events))
 
     def test_reuse_downloads_and_validates_without_generator(self):
@@ -301,13 +314,13 @@ class GitHubTests(Fixture):
         (out / 'cache').mkdir(parents=True)
         with patch('subprocess.run', wraps=__import__('subprocess').run) as run:
             gh.prepare_reuse(client, VERSION, COMMIT, self.source_archive, self.source,
-                             out / self.archive.name, out / self.metadata.name, out / 'cache', out / 'generated.ebuild')
+                             out / self.archive.name, out / self.metadata.name)
             self.assertTrue(all('pycargoebuild' not in str(call) for call in run.call_args_list))
         self.assertEqual((out / self.archive.name).read_bytes(), self.archive.read_bytes())
 
     def test_new_publication_verifies_assets_before_publish(self):
         client = FakeClient()
-        self.assertEqual(gh.publish(client, VERSION, BASE, self.bundle, self.handoff, self.base_manifest, self.metadata_sha, report=lambda _: None), 'generation')
+        self.assertEqual(gh.publish(client, VERSION, BASE, self.bundle, self.candidate, self.manifest, self.metadata_sha, report=lambda _: None), 'generation')
         events = client.events
         patch_index = next(i for i, e in enumerate(events) if e[0] == 'PATCH')
         self.assertEqual(sum(e[0] == 'POST' and 'uploads.github.com' in e[1] for e in events[:patch_index]), 2)
@@ -316,11 +329,11 @@ class GitHubTests(Fixture):
 
     def test_existing_release_reuses_and_conflicts_stop_without_writes(self):
         client = FakeClient(self.assets(), 'published')
-        self.assertEqual(gh.publish(client, VERSION, BASE, self.bundle, self.handoff, self.base_manifest, self.metadata_sha, report=lambda _: None), 'reuse')
+        self.assertEqual(gh.publish(client, VERSION, BASE, self.bundle, self.candidate, self.manifest, self.metadata_sha, report=lambda _: None), 'reuse')
         self.assertFalse(any(e[0] in ('POST', 'PATCH') for e in client.events))
         missing = FakeClient()
         with self.assertRaisesRegex(gh.GitHubError, 'disappeared'):
-            gh.publish(missing, VERSION, BASE, self.bundle, self.handoff, self.base_manifest, self.metadata_sha,
+            gh.publish(missing, VERSION, BASE, self.bundle, self.candidate, self.manifest, self.metadata_sha,
                        report=lambda _: None, expected_mode='reuse')
         self.assertFalse(any(e[0] in ('POST', 'PATCH') for e in missing.events))
         for conflict in ('draft', 'tag'):
@@ -332,7 +345,7 @@ class GitHubTests(Fixture):
                     return original(path, **kwargs)
                 client.api = tag_api
             with self.subTest(conflict=conflict), self.assertRaises(gh.GitHubError):
-                gh.publish(client, VERSION, BASE, self.bundle, self.handoff, self.base_manifest, self.metadata_sha, report=lambda _: None)
+                gh.publish(client, VERSION, BASE, self.bundle, self.candidate, self.manifest, self.metadata_sha, report=lambda _: None)
             self.assertFalse(any(e[0] in ('POST', 'PATCH') for e in client.events))
 
     def test_mismatched_existing_assets_and_incomplete_drafts_never_mutate(self):
@@ -340,11 +353,11 @@ class GitHubTests(Fixture):
         assets[self.archive.name] = b'invalid archive'
         client = FakeClient(assets, 'published')
         with self.assertRaises(gh.GitHubError):
-            gh.publish(client, VERSION, BASE, self.bundle, self.handoff, self.base_manifest, self.metadata_sha, report=lambda _: None)
+            gh.publish(client, VERSION, BASE, self.bundle, self.candidate, self.manifest, self.metadata_sha, report=lambda _: None)
         self.assertFalse(any(e[0] in ('POST', 'PATCH') for e in client.events))
         client = FakeClient({self.archive.name: self.archive.read_bytes()}, 'draft')
         with self.assertRaisesRegex(gh.GitHubError, 'draft'):
-            gh.publish(client, VERSION, BASE, self.bundle, self.handoff, self.base_manifest, self.metadata_sha, report=lambda _: None)
+            gh.publish(client, VERSION, BASE, self.bundle, self.candidate, self.manifest, self.metadata_sha, report=lambda _: None)
         self.assertFalse(any(e[0] in ('POST', 'PATCH') for e in client.events))
 
     def test_failed_upload_verification_never_publishes_draft(self):
@@ -355,7 +368,7 @@ class GitHubTests(Fixture):
             if auth: path.write_bytes(b'corrupt')
         client.download = corrupt
         with self.assertRaisesRegex(gh.GitHubError, 'content mismatch'):
-            gh.publish(client, VERSION, BASE, self.bundle, self.handoff, self.base_manifest, self.metadata_sha, report=lambda _: None)
+            gh.publish(client, VERSION, BASE, self.bundle, self.candidate, self.manifest, self.metadata_sha, report=lambda _: None)
         self.assertFalse(any(e[0] == 'PATCH' for e in client.events))
 
     def test_failed_public_download_stops_after_release_before_pr(self):
@@ -366,7 +379,7 @@ class GitHubTests(Fixture):
             original(url, path, auth=auth)
         client.download = fail_public
         with self.assertRaisesRegex(gh.GitHubError, 'public download unavailable'):
-            gh.publish(client, VERSION, BASE, self.bundle, self.handoff, self.base_manifest, self.metadata_sha, report=lambda _: None)
+            gh.publish(client, VERSION, BASE, self.bundle, self.candidate, self.manifest, self.metadata_sha, report=lambda _: None)
         self.assertTrue(any(e[0] == 'PATCH' for e in client.events))
 
     def test_changed_release_state_stops_before_publishing_draft(self):
@@ -381,27 +394,15 @@ class GitHubTests(Fixture):
             return original_api(path, **kwargs)
         client.api = concurrent
         with self.assertRaisesRegex(gh.GitHubError, 'state changed'):
-            gh.publish(client, VERSION, BASE, self.bundle, self.handoff, self.base_manifest, self.metadata_sha, report=lambda _: None)
+            gh.publish(client, VERSION, BASE, self.bundle, self.candidate, self.manifest, self.metadata_sha, report=lambda _: None)
         self.assertFalse(any(event[0] == 'PATCH' for event in client.events))
 
-    def test_workflow_publishes_before_draft_pr_and_keeps_write_boundary(self):
-        workflow = (Path(__file__).parents[1] / '.github/workflows/zed-release-watcher.yml').read_text()
-        self.assertLess(workflow.index('      - name: Publish validated crates release'),
-                        workflow.index('      - name: Publish Draft release PR'))
+    def test_workflow_keeps_write_boundary(self):
+        workflow = (Path(__file__).parents[1] / '.github/workflows/release-update.yml').read_text()
         self.assertEqual(workflow.count('contents: write'), 1)
         self.assertEqual(workflow.count('pull-requests: write'), 1)
         self.assertIn("github.ref == 'refs/heads/main'", workflow)
-
-    def test_publish_command_rejects_validation_only_and_non_main(self):
-        argv = ['crates_github.py', 'publish', '--version', VERSION, '--base-commit', BASE,
-                '--bundle', str(self.bundle), '--handoff', str(self.handoff), '--base-manifest', str(self.base_manifest), '--metadata-sha256', self.metadata_sha, '--expected-mode', 'generation']
-        for ref, mode in (('refs/heads/feature', 'false'), ('refs/heads/main', 'true')):
-            env = {'GITHUB_TOKEN': 'test-token', 'GITHUB_REF': ref, 'GITHUB_REPOSITORY': gh.REPOSITORY,
-                   'INDEPENDENT_VALIDATION': mode, 'GITHUB_SHA': BASE}
-            with self.subTest(ref=ref, mode=mode), patch.dict(os.environ, env, clear=True), \
-                    patch.object(sys, 'argv', argv), patch.object(gh.Client, 'api') as api:
-                self.assertEqual(gh.main(), 1)
-                api.assert_not_called()
+        self.assertIn("artifact-ids:", workflow)
 
 
 if __name__ == '__main__':

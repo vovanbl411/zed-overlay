@@ -4,13 +4,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
 import sys
 import tempfile
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
+import re
+import subprocess
 from pathlib import Path
 
 import crates_distribution as distribution
@@ -26,70 +24,52 @@ class GitHubError(RuntimeError):
     pass
 
 
-class SafeRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if redirected is not None and urllib.parse.urlsplit(newurl).netloc != urllib.parse.urlsplit(req.full_url).netloc:
-            redirected.remove_header('Authorization')
-        if not newurl.startswith('https://'):
-            raise GitHubError('Refusing a non-HTTPS redirect')
-        return redirected
-
-
 class Client:
+    """Use gh for GitHub operations; public downloads never carry a token."""
     def __init__(self, token: str):
         if not token:
             raise GitHubError('GitHub token is required')
-        self.token = token
-        self.opener = urllib.request.build_opener(SafeRedirect())
-
-    def request(self, url: str, *, method: str = 'GET', payload: bytes | None = None,
-                content_type: str = 'application/json', auth: bool = True,
-                accept: str = 'application/vnd.github+json', output: Path | None = None) -> tuple[int, bytes]:
-        if not url.startswith('https://'):
-            raise GitHubError('Only HTTPS is supported')
-        headers = {'Accept': accept, 'User-Agent': 'zed-overlay-release', 'X-GitHub-Api-Version': '2022-11-28'}
-        if auth:
-            host = urllib.parse.urlsplit(url).hostname
-            if host not in ('api.github.com', 'uploads.github.com'):
-                raise GitHubError('Refusing to send credentials to an unexpected host')
-            headers['Authorization'] = f'Bearer {self.token}'
-        if payload is not None:
-            headers['Content-Type'] = content_type
-        request = urllib.request.Request(url, data=payload, headers=headers, method=method)
-        try:
-            with self.opener.open(request, timeout=90) as response:
-                if output is not None:
-                    with output.open('xb') as dest:
-                        shutil.copyfileobj(response, dest, length=1024 * 1024)
-                    return response.status, b''
-                body = response.read(4_000_001)
-                if len(body) > 4_000_000:
-                    raise GitHubError('GitHub response is too large')
-                return response.status, body
-        except urllib.error.HTTPError as error:
-            error.close()
-            if error.code == 404:
-                return 404, b''
-            raise GitHubError(f'GitHub request failed: HTTP {error.code}') from error
-        except (urllib.error.URLError, OSError) as error:
-            raise GitHubError(f'GitHub network or download error: {error}') from error
+        self.env = {**os.environ, 'GH_TOKEN': token, 'GH_PROMPT_DISABLED': '1'}
 
     def api(self, path: str, *, method: str = 'GET', data: dict | None = None) -> tuple[int, object]:
-        status, body = self.request(API + path, method=method,
-                                    payload=None if data is None else json.dumps(data).encode())
-        if status == 404:
-            return status, None
+        command = ['gh', 'api', '--include', '--method', method, path.lstrip('/')]
+        if data is not None:
+            command += ['--input', '-']
         try:
+            result = subprocess.run(command, input=None if data is None else json.dumps(data).encode(),
+                                    capture_output=True, env=self.env, timeout=90)
+            header, separator, body = result.stdout.replace(b'\r\n', b'\n').partition(b'\n\n')
+            status_line = header.split(b'\n', 1)[0]
+            match = re.fullmatch(rb'HTTP/\S+ ([1-5][0-9]{2})(?: .*)?', status_line)
+            if not separator or match is None:
+                raise GitHubError('GitHub API response has no HTTP status')
+            status = int(match[1])
+            if status == 404 and result.returncode:
+                return status, None
+            if result.returncode or not 200 <= status < 300:
+                raise GitHubError(f'GitHub API request failed: HTTP {status}')
             return status, json.loads(body, object_pairs_hook=distribution.unique_object)
-        except (ValueError, UnicodeError) as error:
-            raise GitHubError('GitHub returned invalid JSON') from error
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            raise GitHubError(f'GitHub API request failed: {error}') from error
+
+    def upload(self, release_id: int, path: Path) -> None:
+        url = f'https://uploads.github.com/repos/{REPOSITORY}/releases/{release_id}/assets?name={path.name}'
+        subprocess.run(['gh', 'api', '--method', 'POST', '-H', 'Content-Type: application/octet-stream',
+                        '--input', str(path), url], check=True, capture_output=True, env=self.env, timeout=300)
 
     def download(self, url: str, path: Path, *, auth: bool = False) -> None:
-        status, _ = self.request(url, auth=auth, output=path,
-                                 accept='application/octet-stream')
-        if status != 200:
-            raise GitHubError(f'Asset download failed: HTTP {status}')
+        if path.exists() or path.is_symlink():
+            raise GitHubError('Download destination already exists')
+        with path.open('xb') as output:
+            if auth:
+                if not re.fullmatch(re.escape(API + f'/repos/{REPOSITORY}/releases/assets/') + r'[1-9][0-9]*', url):
+                    raise GitHubError('Unexpected authenticated asset URL')
+                subprocess.run(['gh', 'api', '-H', 'Accept: application/octet-stream', url],
+                               check=True, stdout=output, stderr=subprocess.PIPE, env=self.env, timeout=300)
+            else:
+                subprocess.run(['curl', '--disable', '--fail', '--silent', '--show-error', '--location',
+                                '--retry', '3', '--proto', '=https', '--proto-redir', '=https',
+                                '--max-time', '300', url], check=True, stdout=output, stderr=subprocess.PIPE, timeout=330)
 
 
 def release_tag(version: str) -> str:
@@ -161,7 +141,7 @@ def public_url(version: str, filename: str) -> str:
 
 
 def prepare_reuse(client: Client, version: str, commit: str, source_archive: Path,
-                  source: Path, archive: Path, metadata: Path, cache: Path, generated: Path) -> None:
+                  source: Path, archive: Path, metadata: Path) -> None:
     mode, release = lookup(client, version)
     if mode != 'reuse':
         raise GitHubError('Release disappeared before reuse')
@@ -178,17 +158,6 @@ def prepare_reuse(client: Client, version: str, commit: str, source_archive: Pat
         raise GitHubError('Published archive asset size or digest mismatch')
     distribution.validate_identity(data, commit, source_archive, source / 'Cargo.lock')
     inspector.inspect(archive, source / 'Cargo.lock')
-    declaration = sync.entries_block(data['git_crates'])
-    for entry in data['git_crates']:
-        repo = entry['repository']
-        revision = entry['revision']
-        filename = f"{repo.rsplit('/', 1)[1]}-{revision}.gh.tar.gz"
-        dest = cache / filename
-        if not dest.exists():
-            client.download(f'{repo}/archive/{revision}.tar.gz', dest)
-    sync.validate_sources(declaration, source, cache)
-    licenses = ''.join(f'LICENSE+="{value}"\n' for value in data['licenses'])
-    generated.write_text(declaration + licenses, encoding='utf-8')
 
 
 def all_releases(client: Client) -> list[dict]:
@@ -219,12 +188,12 @@ def verify_remote_assets(client: Client, release: dict, version: str, bundle: Pa
                 raise GitHubError(f'Remote asset content mismatch: {name}')
 
 
-def publish(client: Client, version: str, base_commit: str, bundle: Path, handoff: Path,
-            base_manifest: Path, metadata_sha256: str, report=print,
+def publish(client: Client, version: str, base_commit: str, bundle: Path, candidate: Path,
+            manifest: Path, metadata_sha256: str, report=print,
             expected_mode: str = 'generation') -> str:
     if expected_mode not in ('generation', 'reuse'):
         raise GitHubError('Invalid validated archive mode')
-    distribution.validate_bundle(bundle, handoff, base_commit, base_manifest, metadata_sha256)
+    distribution.validate_bundle(bundle, version, candidate, manifest, metadata_sha256)
     publication_start = time.monotonic()
     tag = release_tag(version)
     matches = [r for r in all_releases(client) if r.get('tag_name') == tag]
@@ -254,12 +223,7 @@ def publish(client: Client, version: str, base_commit: str, bundle: Path, handof
         release_id = release['id']
         report(f'Draft {tag} created; failed uploads or checks require manual recovery')
         for name in distribution.names(version):
-            content = (bundle / name).read_bytes()
-            status, _ = client.request(f'https://uploads.github.com/repos/{REPOSITORY}/releases/{release_id}/assets?name={name}',
-                                       method='POST', payload=content,
-                                       content_type='application/octet-stream')
-            if status != 201:
-                raise GitHubError(f'Asset upload failed: {name} HTTP {status}')
+            client.upload(release_id, bundle / name)
         status, release = client.api(f'/repos/{REPOSITORY}/releases/{release_id}')
         if status != 200 or not isinstance(release, dict):
             raise GitHubError('Cannot inspect uploaded draft release')
@@ -294,14 +258,9 @@ def publish(client: Client, version: str, base_commit: str, bundle: Path, handof
             if dest.stat().st_size != local.stat().st_size or distribution.sha256(dest) != distribution.sha256(local):
                 raise GitHubError(f'Public asset does not match validated bundle: {name}')
             if name.endswith('.tar.xz'):
-                metadata = release_handoff_metadata(handoff, base_commit)
-                inspector.verify_manifest(dest, handoff / metadata['manifest_path'])
+                inspector.verify_manifest(dest, manifest)
     report(f'Public download verification: {time.monotonic() - public_start:.1f}s')
     return result
-
-
-def release_handoff_metadata(handoff: Path, base_commit: str) -> dict:
-    return distribution.release_handoff.validate_release_handoff(handoff, expected_base_commit=base_commit)
 
 
 def main() -> int:
@@ -310,36 +269,18 @@ def main() -> int:
     lookup_parser = sub.add_parser('lookup')
     lookup_parser.add_argument('--version', required=True)
     reuse = sub.add_parser('reuse')
-    for name in ('version', 'commit', 'source-archive', 'source', 'archive', 'metadata', 'cache', 'generated'):
+    for name in ('version', 'commit', 'source-archive', 'source', 'archive', 'metadata'):
         reuse.add_argument('--' + name, required=True)
-    publisher = sub.add_parser('publish')
-    for name in ('version', 'base-commit', 'base-manifest', 'bundle', 'handoff', 'expected-mode', 'metadata-sha256'):
-        publisher.add_argument('--' + name, required=True)
     args = parser.parse_args()
     try:
-        client = Client(os.environ.get('GITHUB_TOKEN', ''))
+        client = Client(os.environ.get('GH_TOKEN', '') or os.environ.get('GITHUB_TOKEN', ''))
         if args.action == 'lookup':
             print(lookup(client, args.version)[0])
         elif args.action == 'reuse':
             prepare_reuse(client, args.version, args.commit, Path(args.source_archive), Path(args.source),
-                          Path(args.archive), Path(args.metadata), Path(args.cache), Path(args.generated))
-        else:
-            if (os.environ.get('GITHUB_REF') != 'refs/heads/main' or
-                    os.environ.get('GITHUB_REPOSITORY') != REPOSITORY or
-                    os.environ.get('INDEPENDENT_VALIDATION') != 'false' or
-                    os.environ.get('GITHUB_SHA') != args.base_commit):
-                raise GitHubError('Publication requires main, the workflow base, and production mode')
-            start = time.monotonic()
-            result = publish(client, args.version, args.base_commit, Path(args.bundle), Path(args.handoff),
-                             Path(args.base_manifest), args.metadata_sha256, expected_mode=args.expected_mode)
-            print(f'Release result: {result}; publication and public verification: {time.monotonic() - start:.1f}s')
-            print(f'Crates release: https://github.com/{REPOSITORY}/releases/tag/{release_tag(args.version)}')
-            output = os.environ.get('GITHUB_OUTPUT')
-            if output:
-                with open(output, 'a', encoding='utf-8') as f:
-                    f.write(f'publication_result={result}\n')
+                          Path(args.archive), Path(args.metadata))
     except (GitHubError, OSError, ValueError, KeyError, distribution.snapshot.CargoSnapshotError,
-            distribution.release_handoff.HandoffError) as error:
+            subprocess.SubprocessError) as error:
         print(f'Crates release error: {error}', file=sys.stderr)
         return 1
     return 0
