@@ -50,6 +50,11 @@ registry crates; the generator may still download dependencies for metadata.
 JSON from the previous 0.16.0 generator remains supported. The owner reviews
 license changes.
 
+In both generation and reuse, before Manifest generation, the registry archive's
+complete file inventory, SHA-256 contents and modes are compared with local
+`.crate` files independently verified against Cargo.lock. Published assets are
+not overwritten. This does not change Git crate handling.
+
 Native `pkgdev manifest` uses the local distdir before archive publication.
 Fallback and shared distfile records are preserved; obsolete records are
 removed. Custom checks remain for archive/source/Cargo.lock identity, Git crate
