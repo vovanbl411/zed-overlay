@@ -62,9 +62,9 @@ prepare_portage() {
 
 prepare_generator() {
   python3 -m venv "$work/venv"
-  env -u GITHUB_TOKEN "$work/venv/bin/python" -m pip install 'pycargoebuild==0.17.2' 'pkgcore==0.12.51' 'pkgdev==0.2.19' 'pkgcheck==0.10.49'
+  env -u GITHUB_TOKEN -u GH_TOKEN "$work/venv/bin/python" -m pip install 'pycargoebuild==0.17.2' 'pkgcore==0.12.51' 'pkgdev==0.2.19' 'pkgcheck==0.10.49'
   test "$("$work/venv/bin/python" -c 'import importlib.metadata; print(importlib.metadata.version("pycargoebuild"))')" = 0.17.2
-  docker run --rm --volumes-from zed-independent-portage --entrypoint cat "$GENTOO_STAGE3_IMAGE" /var/db/repos/gentoo/metadata/license-mapping.conf > "$work/license-mapping.conf"
+  docker run --rm --network none --volumes-from zed-independent-portage:ro --entrypoint cat "$GENTOO_STAGE3_IMAGE" /var/db/repos/gentoo/metadata/license-mapping.conf > "$work/license-mapping.conf"
   test -s "$work/license-mapping.conf"
   summary 'Generator: pycargoebuild 0.17.2'
 }
@@ -95,8 +95,7 @@ generate() {
 reuse() {
   PYTHONDONTWRITEBYTECODE=1 python3 "$overlay/scripts/crates_github.py" reuse \
     --version "$version" --commit "$upstream_commit" --source-archive "$source_archive" \
-    --source "$source_dir" --archive "$archive" --metadata "$metadata" \
-    --cache "$work/cache" --generated "$work/generated-zed.ebuild"
+    --source "$source_dir" --archive "$archive" --metadata "$metadata"
   update_metadata --use-crate-tarball
 }
 
@@ -137,7 +136,7 @@ validate_candidate() {
     "$GENTOO_STAGE3_IMAGE" /bin/bash -euo pipefail -c '
       mkdir -p /etc/portage/repos.conf /etc/portage/package.accept_keywords /etc/portage/package.use
       printf "%s\n" "[DEFAULT]" "main-repo = gentoo" "[gentoo]" "location = /var/db/repos/gentoo" "auto-sync = no" "[zed-overlay]" "location = /overlay" "masters = gentoo" "auto-sync = no" > /etc/portage/repos.conf/zed-overlay.conf
-      printf "=app-editors/zed-%s::zed-overlay ~amd64\n" "$CANDIDATE_VERSION" > /etc/portage/package.accept_keywords/zed-candidate
+      printf "=app-editors/zed-%s::zed-overlay ~amd64\n" "$CANDIDATE_VERSION" "$FALLBACK_VERSION" > /etc/portage/package.accept_keywords/zed-candidate
       printf "%s\n" "media-libs/vulkan-loader wayland" "media-video/pipewire sound-server" > /etc/portage/package.use/zed-validation
       export DISTDIR=/experiment/dist
       test "$(portageq envvar DISTDIR)" = "$DISTDIR"
@@ -147,7 +146,9 @@ validate_candidate() {
       PYTHONDONTWRITEBYTECODE=1 python3 scripts/inspect_zed_archive.py --archive "/experiment/dist/zed-${CANDIDATE_VERSION}.tar.gz" --manifest /overlay/app-editors/zed/Manifest
       PYTHONDONTWRITEBYTECODE=1 python3 scripts/crates_distribution.py verify-rotation /experiment/original-Manifest /overlay/app-editors/zed/Manifest "/overlay/app-editors/zed/zed-${FALLBACK_VERSION}.ebuild" "$CANDIDATE_EBUILD"
       start=$SECONDS
-      emerge -pv --with-bdeps=y --autounmask=n --oneshot "=app-editors/zed-${CANDIDATE_VERSION}::zed-overlay"
+      for version in "$CANDIDATE_VERSION" "$FALLBACK_VERSION"; do
+        emerge -pv --with-bdeps=y --autounmask=n --oneshot "=app-editors/zed-${version}::zed-overlay"
+      done
       echo "Portage dependency resolution: $((SECONDS-start))s" | tee -a /experiment/logs/timing.txt
       start=$SECONDS
       PYTHONDONTWRITEBYTECODE=1 python3 scripts/check_zed_cargo_snapshot.py --ebuild "$CANDIDATE_EBUILD" --source "/experiment/source/zed-${CANDIDATE_VERSION}"

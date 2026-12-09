@@ -13,20 +13,11 @@ from pathlib import Path
 import crates_distribution as distribution
 import overlay_policy
 import prepare_zed_release as packaging
-from release_handoff import create_release_handoff
+from release_handoff import accepted, candidate_tree, git, require, verify_checkout
 
 ROOT = Path(__file__).resolve().parents[1]
 UPSTREAM = "zed-industries/zed"
 REPOSITORY = "vovanbl411/zed-overlay"
-
-
-def git(root: Path, *args: str, data: bytes | None = None) -> bytes:
-    return subprocess.run(["git", "-C", str(root), *args], input=data, capture_output=True, check=True).stdout
-
-
-def require(condition: bool, message: str) -> None:
-    if not condition:
-        raise ValueError(message)
 
 
 def gh_api(endpoint: str) -> dict:
@@ -55,33 +46,10 @@ def resolve_tag(tag: str) -> str:
     return obj["sha"]
 
 
-def accepted(root: Path) -> tuple[str, str]:
-    ebuilds = packaging.stable_ebuilds(root)
-    require(len(ebuilds) == 2, "Expected exactly two stable ebuilds")
-    require(len(list((root / "app-editors/zed").glob("*.ebuild"))) == 2, "Unexpected ebuild")
-    return tuple(packaging.version_text(item.version) for item in ebuilds)
-
-
-def candidate_tree(root: Path, version: str, removed: str) -> str:
-    expected = {(b"M", b"app-editors/zed/Manifest"),
-                (b"A", f"app-editors/zed/zed-{version}.ebuild".encode()),
-                (b"A", f"app-editors/zed/files/zed-{version}-wayland-only.patch".encode()),
-                (b"D", f"app-editors/zed/zed-{removed}.ebuild".encode()),
-                (b"D", f"app-editors/zed/files/zed-{removed}-wayland-only.patch".encode())}
-    entries = git(root, "diff", "--cached", "--no-renames", "--name-status", "-z").split(b"\0")
-    require(entries[-1] == b"" and len(entries) == 2 * len(expected) + 1
-            and set(zip(entries[::2], entries[1::2])) == expected, "Unexpected staged release changes")
-    git(root, "diff", "--cached", "--check")
-    for action, path in expected:
-        mode = git(root, "ls-tree", "HEAD", "--", path.decode()) if action == b"D" else git(root, "ls-files", "--stage", "--", path.decode())
-        require(mode.startswith(b"100644 "), f"Unexpected mode: {path!r}")
-    return git(root, "write-tree").decode().strip()
-
-
 def prepare(tag: str, expected_commit: str, dry_run: bool) -> None:
     base = os.environ["GITHUB_SHA"]
-    require(git(ROOT, "rev-parse", "HEAD").decode().strip() == base
-            and not git(ROOT, "status", "--porcelain"), "Source checkout differs from base")
+    verify_checkout(ROOT, base)
+    overlay_policy.validate_overlay(ROOT)
     removed, fallback = accepted(ROOT)
     commit = resolve_tag(tag)
     require(not expected_commit or commit == expected_commit, "Upstream tag moved after discovery")
@@ -95,6 +63,7 @@ def prepare(tag: str, expected_commit: str, dry_run: bool) -> None:
     subprocess.run(["git", "clone", "--no-local", "--no-checkout", str(ROOT), str(workspace)], check=True)
     git(workspace, "remote", "remove", "origin")
     git(workspace, "checkout", "--detach", base)
+    verify_checkout(workspace, base)
     result = packaging.prepare_release(workspace, version, dry_run=False)
     package = workspace / "app-editors/zed"
     require(not result.plan.reuse_existing_patch, "Unexpected preexisting candidate patch")
@@ -108,6 +77,7 @@ def prepare(tag: str, expected_commit: str, dry_run: bool) -> None:
     git(workspace, "add", "-A", "--", "app-editors/zed")
     overlay_policy.validate_overlay(workspace)
     tree = candidate_tree(workspace, version, removed)
+    require(accepted(workspace) == (fallback, version), "Unexpected candidate retention")
     require(not git(workspace, "diff") and not git(workspace, "ls-files", "--others", "--exclude-standard"),
             "Unexpected files after candidate preparation")
     bundle = temp / "crates-distribution"
@@ -127,7 +97,8 @@ def prepare(tag: str, expected_commit: str, dry_run: bool) -> None:
     (handoff / "candidate.patch").write_bytes(git(workspace, "diff", "--cached", "--binary", "--full-index", "--no-renames", "--no-ext-diff"))
     for name in (archive_name, metadata_name):
         (bundle / name).rename(handoff / name)
-    require(not git(ROOT, "status", "--porcelain"), "Source checkout changed")
+    verify_checkout(ROOT, base)
+    require(resolve_tag(tag) == commit, "Upstream tag moved during Prepare")
     print("Prepared release:", json.dumps(evidence))
 
 

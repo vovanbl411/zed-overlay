@@ -132,8 +132,11 @@ def validate_overlay(
         require_file(package_dir / required_name)
 
     ebuilds = tuple(sorted(package_dir.glob("zed-*.ebuild")))
-    if not ebuilds:
-        raise OverlayPolicyError(f"No Zed ebuild found in {PACKAGE_DIRECTORY}.")
+    if len(ebuilds) != 2 or any(not re.fullmatch(r"zed-(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.ebuild", path.name) for path in ebuilds):
+        raise OverlayPolicyError("Expected exactly two stable Zed ebuilds.")
+    expected_patches = {f"{path.stem}-wayland-only.patch" for path in ebuilds}
+    if {path.name for path in (package_dir / "files").glob("zed-*-wayland-only.patch")} != expected_patches:
+        raise OverlayPolicyError("Wayland-only patch retention differs from ebuild retention.")
     for ebuild_path in ebuilds:
         if not PATCH_REFERENCE.search(ebuild_path.read_text(encoding="utf-8")):
             raise OverlayPolicyError(
