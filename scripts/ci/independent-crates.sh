@@ -121,7 +121,7 @@ validate_candidate() {
     cd "$overlay"
     env -u GITHUB_TOKEN -u GH_TOKEN "$work/venv/bin/pmaint" sync --import-masters .
     env -u GITHUB_TOKEN -u GH_TOKEN "$work/venv/bin/pkgdev" manifest --distdir "$work/dist" app-editors/zed
-    env -u GITHUB_TOKEN -u GH_TOKEN "$work/venv/bin/pkgcheck" scan --exit app-editors/zed
+    env -u GITHUB_TOKEN -u GH_TOKEN "$work/venv/bin/pkgcheck" scan --exit
   ) 2>&1 | tee "$work/logs/pkgcore.log"
   docker run --rm --network none --volumes-from zed-independent-portage:ro \
     --mount "type=bind,src=$overlay,dst=/overlay,readonly" \
