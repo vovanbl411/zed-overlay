@@ -13,7 +13,7 @@ permissions:
 jobs:
   policy:
     name: Overlay policy
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - name: Check out the overlay
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -26,7 +26,7 @@ jobs:
       # Проверяем синтаксис shell-скриптов: этот быстрый gate ловит ошибки разбора
       # и не требует отдельного линтера для shell.
       - name: Check CI shell syntax
-        run: bash -n scripts/ci/*.sh
+        run: for script in scripts/ci/*.sh; do bash -n "$script"; done
 
       - name: Run unit tests
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
