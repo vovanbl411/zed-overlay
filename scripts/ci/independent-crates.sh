@@ -85,7 +85,7 @@ update_metadata() {
 
 generate() {
   update_metadata --write-crate-tarball
-  PYTHONDONTWRITEBYTECODE=1 python3 "$overlay/scripts/inspect_zed_archive.py" --archive "$archive" --lock "$source_dir/Cargo.lock" | tee -a "$GITHUB_STEP_SUMMARY"
+  PYTHONDONTWRITEBYTECODE=1 python3 "$overlay/scripts/inspect_zed_archive.py" --archive "$archive" --lock "$source_dir/Cargo.lock" --cache "$work/cache" | tee -a "$GITHUB_STEP_SUMMARY"
   PYTHONDONTWRITEBYTECODE=1 python3 "$overlay/scripts/crates_distribution.py" create \
     --version "$version" --commit "$upstream_commit" --source "$source_dir" \
     --source-archive "$source_archive" --lock "$source_dir/Cargo.lock" --archive "$archive" \
@@ -97,6 +97,7 @@ reuse() {
     --version "$version" --commit "$upstream_commit" --source-archive "$source_archive" \
     --source "$source_dir" --archive "$archive" --metadata "$metadata"
   update_metadata --use-crate-tarball
+  PYTHONDONTWRITEBYTECODE=1 python3 "$overlay/scripts/inspect_zed_archive.py" --archive "$archive" --lock "$source_dir/Cargo.lock" --cache "$work/cache" | tee -a "$GITHUB_STEP_SUMMARY"
 }
 
 verify_inputs() {
