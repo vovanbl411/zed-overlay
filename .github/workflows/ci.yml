@@ -2,10 +2,9 @@
 name: CI
 
 on:
-  pull_request:
   push:
-    branches:
-      - main
+    branches: [main]
+  pull_request:
 
 permissions:
   contents: read
@@ -28,5 +27,5 @@ jobs:
       - name: Check CI shell syntax
         run: for script in scripts/ci/*.sh; do bash -n "$script"; done
 
-      - name: Run unit tests
+      - name: Run Python unit tests
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v

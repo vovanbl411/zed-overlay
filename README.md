@@ -108,7 +108,7 @@ Cargo.lock, WebRTC, разрешение зависимостей Portage и п�
 
 ## Автоматизация
 
-Локальная адаптация [Gentoo Overlay Standard v0.5](https://github.com/vovanbl411/gentoo-overlay-standard/blob/5a471980b05a351bf57b7b60e6ebf0b2a8aa46c8/STANDARD.md):
+Локальная адаптация [Gentoo Overlay Standard v0.6](https://github.com/vovanbl411/gentoo-overlay-standard/blob/6873ecfe3765c95a1d258d8f0f32f8048b2b50b2/STANDARD.md):
 Discover → Prepare → Publish → Draft PR → CI → решение владельца.
 Автоматического merge нет. Подготовка работает с read-only правами,
 а публикация разрешена только из доверенного workflow на `main`.
