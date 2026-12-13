@@ -78,7 +78,7 @@ class SourceArchiveTests(unittest.TestCase):
 
     def test_real_git_tree_object_matches_archive(self) -> None:
         repository = Path(self.temp.name) / 'objects.git'
-        subprocess.run(['git', 'init', '--bare', '-q', str(repository)], check=True)
+        subprocess.run(['git', 'init', '--object-format=sha1', '--bare', '-q', str(repository)], check=True)
         blob = subprocess.run(['git', '-C', str(repository), 'hash-object', '-w', '--stdin'],
                               input=b'locked', stdout=subprocess.PIPE, check=True).stdout.strip()
         tree = subprocess.run(['git', '-C', str(repository), 'mktree'],

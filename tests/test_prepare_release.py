@@ -40,7 +40,7 @@ class PrepareTests(unittest.TestCase):
             self.assertFalse((self.root / "runner").exists())
 
     def test_failed_validation_never_creates_handoff(self):
-        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        subprocess.run(["git", "init", "--object-format=sha1", "-q", str(self.root)], check=True)
         prepare.git(self.root, "config", "user.name", "test")
         prepare.git(self.root, "config", "user.email", "test@example.invalid")
         prepare.git(self.root, "config", "commit.gpgsign", "false")

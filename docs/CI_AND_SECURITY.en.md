@@ -66,7 +66,7 @@ exact commit, required CI, full build, absence of unwanted X11 linkage and nativ
 Wayland startup. arm64 remains unverified.
 
 The historical local Portage troubleshooting note is preserved below.
-Manifest generation in v0.5 automation uses pkgdev, not ebuild manifest.
+Automated Manifest generation uses pkgdev, not ebuild manifest.
 
 ## Local `ebuild manifest` troubleshooting
 

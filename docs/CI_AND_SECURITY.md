@@ -67,7 +67,7 @@ diff, точный commit, обязательный CI, полную сборк�
 X11 linkage и нативный Wayland startup. arm64 остаётся непроверенным.
 
 Для локальной диагностики Portage сохранена историческая заметка ниже.
-Генерация Manifest в автоматизации v0.5 использует pkgdev, а не ebuild manifest.
+Автоматическая генерация Manifest использует pkgdev, а не ebuild manifest.
 
 ## Локальная диагностика `ebuild manifest`
 

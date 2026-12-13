@@ -8,7 +8,7 @@ adapted for a Wayland-only production feature graph.
 
 - This repository defines packaging, Wayland-only policy, release automation
   and accepted project decisions.
-- Follow the local adaptation of [Gentoo Overlay Standard v0.5](https://github.com/vovanbl411/gentoo-overlay-standard/blob/5a471980b05a351bf57b7b60e6ebf0b2a8aa46c8/STANDARD.md).
+- Follow the local adaptation of [Gentoo Overlay Standard v0.6](https://github.com/vovanbl411/gentoo-overlay-standard/blob/6873ecfe3765c95a1d258d8f0f32f8048b2b50b2/STANDARD.md).
 - README and docs/AUTOMATION.md describe current maintenance; CHECKPOINT.md
   records verified state and remaining acceptance gates.
 - The Under the Hood handbook describes the historical pre-v0.5 architecture.
@@ -50,9 +50,10 @@ adapted for a Wayland-only production feature graph.
 ## Validation boundaries
 
 - The patch applies with `gpatch --dry-run -p1`.
-- CI validates release preparation, dependency resolution, the version-specific
-  patch, handoff, and controlled publish flow. It deliberately does not perform
-  a full Zed build or runtime acceptance.
+- CI checks the overlay policy, shell syntax and automation tests. Prepare
+  validates the candidate, dependency resolution and version-specific patch.
+  Publish verifies the handoff and publication conditions. None of these
+  replaces a full Zed build or runtime acceptance.
 - Manual Gentoo acceptance is required before a new release is treated as
   runtime-validated: build the package, check `scanelf` and `lddtree`, and
   verify native Wayland startup without unwanted X11 runtime linkage.

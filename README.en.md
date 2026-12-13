@@ -109,7 +109,7 @@ unverified, although the ebuild carries the `~arm64` keyword.
 
 ## Automation
 
-Local adaptation of [Gentoo Overlay Standard v0.5](https://github.com/vovanbl411/gentoo-overlay-standard/blob/5a471980b05a351bf57b7b60e6ebf0b2a8aa46c8/STANDARD.md):
+Local adaptation of [Gentoo Overlay Standard v0.6](https://github.com/vovanbl411/gentoo-overlay-standard/blob/6873ecfe3765c95a1d258d8f0f32f8048b2b50b2/STANDARD.md):
 Discover → Prepare → Publish → Draft PR → CI → owner decision.
 There is no automatic merge. Preparation uses read-only permissions; publication
 is allowed only from a trusted workflow on `main`.
